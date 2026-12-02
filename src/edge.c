@@ -70,7 +70,6 @@
 #define PUNCH_RETRY_LIMIT               3    /* give-up retries (cone) */
 #define PUNCH_RETRY_LIMIT_SYM           4    /* give-up retries (symmetric) */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
-#define PUNCH_SLOW_RETRY_SECS           120  /* sec: after plain punch fails, retry the symmetric phase this often */
 #define PUNCH_WIN_RADIUS                10   /* ports sprayed around the primary target */
 #define PUNCH_WIN_RADIUS_SYM            16   /* ports sprayed when either side is symmetric */
 #define PUNCH_WIN_EARLY_RADIUS          4    /* round-0 narrow window (fewer packets first) */
@@ -1826,20 +1825,14 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     if ( v4_punchable ) {
         send_probe(eee, &peer->sock, peer->mac_addr, 0);
         send_register(eee, &peer->sock);   /* primary target only, never a guess */
-        /* Plain punch first: primary address only. Only after it keeps failing
-         * (punch_sym_phase) do we spray/predict ports to try a
-         * symmetric<->symmetric hole — spraying too early churns a CGNAT
-         * symmetric edge's mapping table and breaks the plain cone path. */
-        if ( peer->punch_sym_phase ) {
-            if ( use_pred )
-                punch_spray(eee, peer, 0, 1, 1);
-            else if ( peer->punch_round == 0 )
-                punch_spray(eee, peer, PUNCH_WIN_EARLY_RADIUS, 1, 0);
-            else
-                punch_spray(eee, peer,
-                            sym_side ? PUNCH_WIN_RADIUS_SYM : PUNCH_WIN_RADIUS,
-                            sym_side ? 1 : 2, 0);
-        }
+        if ( use_pred )
+            punch_spray(eee, peer, 0, 1, 1);
+        else if ( peer->punch_round == 0 )
+            punch_spray(eee, peer, PUNCH_WIN_EARLY_RADIUS, 1, 0);
+        else
+            punch_spray(eee, peer,
+                        sym_side ? PUNCH_WIN_RADIUS_SYM : PUNCH_WIN_RADIUS,
+                        sym_side ? 1 : 2, 0);
     }
 }
 
@@ -1948,40 +1941,30 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             continue;
         } else if ( scan->punch_failed )
         {
-            /* Two-phase punch:
-             *  - Plain phase: 40s apart up to the retry limit, primary port only.
-             *  - Symmetric phase: once the plain series keeps failing, switch to
-             *    port prediction + spray to try a symmetric<->symmetric hole, and
-             *    retry that every PUNCH_SLOW_RETRY_SECS instead of settling for
-             *    relay-only (NAT mappings drift over time). */
-            time_t wait;
-            if ( scan->punch_sym_phase )
-                wait = PUNCH_SLOW_RETRY_SECS;
-            else if ( scan->punch_retry_count >= punch_retry_limit_for(eee, scan) )
-                wait = PUNCH_SLOW_RETRY_SECS;
-            else
-                wait = 40;
-
-            if ( (now - scan->punch_reset_time) > wait )
+            if ( scan->punch_retry_count >= punch_retry_limit_for(eee, scan) ) {
+                prev = scan;
+                scan = scan->next;
+                continue;
+            }
+            if ( (now - scan->punch_reset_time) > 40 )
             {
-                if ( !scan->punch_sym_phase &&
-                     scan->punch_retry_count >= punch_retry_limit_for(eee, scan) )
-                {
-                    scan->punch_sym_phase = 1;
-                    traceEvent(TRACE_NORMAL, "Plain punch failed for %s - enabling symmetric port prediction/spray",
-                               PEER_ID(mac_tmp, scan));
-                }
-                else if ( !scan->punch_sym_phase )
-                {
-                    scan->punch_retry_count++;
+                scan->punch_retry_count++;
+                if ( scan->punch_retry_count >= punch_retry_limit_for(eee, scan) ) {
+                    traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
+                               PEER_ID(mac_tmp, scan),
+                               scan->punch_retry_count);
+                    prev = scan;
+                    scan = scan->next;
+                    continue;
                 }
                 scan->punch_failed = 0;
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (phase %s)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/%u)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_sym_phase ? "symmetric" : "plain");
+                           scan->punch_retry_count,
+                           punch_retry_limit_for(eee, scan));
                 start_punch(eee, scan);
             }
         }
@@ -2124,7 +2107,6 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                     scan->punch_start_time   = 0;
                     scan->punch_failed       = 0;
                     scan->punch_retry_count  = 0;
-                    scan->punch_sym_phase    = 0;
                     scan->punch_reset_time   = 0;
                     scan->lan_punch_start    = 0;
                     scan->lan_punch_done     = 0;
@@ -2349,7 +2331,6 @@ void try_send_register( n2n_edge_t * eee,
             scan->punch_start_time = 0;
             scan->punch_failed = 0;
             scan->punch_retry_count = 0;
-            scan->punch_sym_phase = 0;
             scan->punch_reset_time = 0;
             scan->lan_punch_start = 0;
             scan->lan_punch_done = 0;
@@ -2821,6 +2802,19 @@ static int nat_addr_private( const uint8_t * a ) /* network-order IPv4 */
            ( a[0] == 192 && a[1] == 168 );
 }
 
+/* True when a brother supernode on a DISTINCT public IPv4 is known, i.e. the
+ * cross-IP probe alone can arbitrate NAT3/NAT4. In that case the lport+1 twin
+ * probe is skipped: it is redundant and only opens a second NAT mapping. */
+static int nat_cross_brother_available( const n2n_edge_t * eee )
+{
+    return ( eee->sn_num >= 2 &&
+             eee->sn_query.family == AF_INET &&
+             eee->supernode.family == AF_INET &&
+             sock_equal( &(eee->sn_query), &(eee->supernode) ) != 0 &&
+             memcmp( eee->sn_query.addr.v4, eee->supernode.addr.v4,
+                     IPV4_SIZE ) != 0 );
+}
+
 static void nat_classify( n2n_edge_t * eee )
 {
     const char *old, *new;
@@ -2850,7 +2844,20 @@ static void nat_classify( n2n_edge_t * eee )
                        eee->nat_seen_sn2.family == AF_INET &&
                        eee->nat_seen_sn_cross.port != eee->nat_seen_sn2.port );
 
-    if ( pub1 && pub2 && !reuse2 &&
+    /* Brother on a distinct IP: no lport+1 twin probe is sent, so the cross-IP
+     * observation is the arbiter. Same port toward both IPs => endpoint-
+     * independent mapping (cone family); a different port => symmetric. */
+    int cross_brother = nat_cross_brother_available( eee );
+
+    if ( cross_brother && eee->nat_seen_sn_cross.family != AF_INET )
+        return; /* wait for the brother's echo before deciding */
+
+    if ( cross_brother )
+        new_type = cross_diff ? N2N_NAT_SYMMETRIC
+                  : ( eee->fc_seen ? N2N_NAT_FULL_CONE
+                    : ( eee->nat_bounce_seen ? N2N_NAT_RESTRICTED
+                                             : N2N_NAT_PORT_RESTRICT ) );
+    else if ( pub1 && pub2 && !reuse2 &&
          ( ( eee->nat_seen_sn2_alt.family == AF_INET &&
              eee->nat_seen_sn2.port != eee->nat_seen_sn2_alt.port ) ||
            memcmp( eee->nat_seen_sn1.addr.v4, eee->nat_seen_sn2.addr.v4, IPV4_SIZE ) != 0 ||
@@ -3156,11 +3163,14 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
             random_bytes( NULL, eee->sn_probe_cookie, N2N_COOKIE_SIZE );
             eee->sn_probe_cookie_valid = 1;
 
-            /* Twin probe to the current supernode's main + alt port (lport,
-             * lport+1): equal public ports prove per-IP reuse -> NAT3 (punches
-             * fine); this is the reliable NAT3/NAT4 arbiter, kept everywhere. */
+            /* NAT probe to the current supernode. The lport+1 twin probe is the
+             * NAT3/NAT4 arbiter only while no cross-IP brother is known. */
             send_register_super( eee, &(eee->supernode), 0, 2, NULL );
-            if ( eee->supernode.family == AF_INET &&
+            /* Skip the lport+1 twin probe when a brother on a distinct IP is
+             * known: the cross-IP probe already arbitrates NAT3/NAT4, and the
+             * extra packet would only open another mapping on symmetric NATs. */
+            if ( !nat_cross_brother_available( eee ) &&
+                 eee->supernode.family == AF_INET &&
                  eee->supernode.port != 0xFFFF )
             {
                 n2n_sock_t snq_alt = eee->supernode;
@@ -3168,9 +3178,9 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
                 send_register_super( eee, &snq_alt, 0, 2, NULL );
             }
 
-            /* Cross-IP probe to sn2 (distinct public IP, no NAT1 verdict yet):
-             * confirmatory only — cross-IP difference must never upgrade to NAT4
-             * (the within-IP reuse evidence above is the arbiter). */
+            /* Cross-IP probe to sn2 (distinct public IP, no NAT1 verdict yet).
+             * When such a brother exists this is the sole NAT3/NAT4 arbiter
+             * (see nat_classify); otherwise it only vetoes NAT1. */
             int cross_probe = ( eee->sn_num >= 2 &&
                              eee->sn_query.family == AF_INET &&
                              eee->supernode.family == AF_INET &&
@@ -4906,7 +4916,6 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_start_time = 0;
     pending->punch_retry_count = 0;
     pending->punch_reset_time = 0;
-    pending->punch_sym_phase = 0;
     pending->punch_round = 0;
     pending->punch_round_time = 0;
     pending->lan_punch_start = 0;
