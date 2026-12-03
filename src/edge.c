@@ -70,6 +70,8 @@
 #define PUNCH_RETRY_LIMIT               3    /* give-up retries (cone) */
 #define PUNCH_RETRY_LIMIT_SYM           4    /* give-up retries (symmetric) */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
+#define PUNCH_NAIVE_SECS                6    /* sec: phase-1 dense-probe window (7.1-style) */
+#define PUNCH_NAIVE_INTERVAL            1    /* sec: phase-1 probe cadence (dense, like 7.1) */
 #define PUNCH_WIN_RADIUS                10   /* ports sprayed around the primary target */
 #define PUNCH_WIN_RADIUS_SYM            16   /* ports sprayed when either side is symmetric */
 #define PUNCH_WIN_EARLY_RADIUS          4    /* round-0 narrow window (fewer packets first) */
@@ -1836,7 +1838,26 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     }
 }
 
-/** Start hole-punch for a peer: arm the 5/8 rounds x 2s punch loop. */
+/** Phase-1 (7.1-style) probe: PROBE the peer's primary address only — no spray,
+ *  no prediction, no REGISTER. Dense re-probing is driven by check_punch_timeouts.
+ *  Easy NATs connect within this window, as fast as 7.1. */
+static void punch_naive_probe( n2n_edge_t * eee, struct peer_info * peer )
+{
+    int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
+    int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
+                         !is_empty_ip_address(&peer->sock6));
+    int v4_punchable = (peer->sock.family == AF_INET && eee->udp_sock != -1 &&
+                        peer->sock.addr.v4[0] != 127);
+
+    if ( we_have_ipv6 && peer_has_ipv6 )
+        send_probe(eee, &peer->sock6, peer->mac_addr, 0);
+    if ( v4_punchable )
+        send_probe(eee, &peer->sock, peer->mac_addr, 0);
+}
+
+/** Start hole-punch for a peer: phase 1 is a 7.1-style dense probe window; if it
+ *  does not produce a direct link, check_punch_timeouts escalates to the enhanced
+ *  spray/prediction rounds. */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 {
     MACSTR_TMP(mac_tmp);
@@ -1846,7 +1867,6 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     if ( peer->punch_failed ) return;           /* already gave up */
     if ( peer->punch_start_time != 0 ) return;  /* already in progress */
 
-    /* 5 rounds x 2s: punch, then re-register so the PUNCH handoff refreshes the address. */
     int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
                     ( peer->sock6.family == AF_INET6 &&
                       !is_empty_ip_address(&peer->sock6) &&
@@ -1855,16 +1875,18 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 
     peer->punch_start_time = n2n_now();
     peer->punch_round = 0;
+    peer->punch_phase = 0;                       /* start with the naive window */
     peer->punch_round_time = peer->punch_start_time;
-    traceEvent(TRACE_INFO, "rounds started for %s",
+    traceEvent(TRACE_INFO, "naive punch started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
-    punch_round(eee, peer); /* round-0: punch with the known address now */
+    punch_naive_probe(eee, peer); /* first dense probe at the known address */
     eee->punch_round_reg = 1; /* round re-registration refreshes the handoff */
     send_register_super(eee, &eee->supernode, 1, 0, NULL);
     send_query_peer(eee, peer->mac_addr);
 }
 
-/** Drive the 5 rounds x 2s punch cadence; after a give-up retry every 40s. */
+/** Drive the two-phase punch: phase 1 dense 7.1-style probing, then phase 2
+ *  enhanced spray/prediction rounds; after a give-up retry every 40s. */
 static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 {
     struct peer_info * scan = eee->pending_peers;
@@ -1903,8 +1925,34 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 
         if ( scan->punch_start_time != 0 && !scan->punch_failed )
         {
-            /* Punch with the latest known address; a missing PUNCH handoff never blocks. */
-            if ( (now - scan->punch_round_time) >= PUNCH_ROUND_INTERVAL )
+            if ( scan->punch_phase == 0 )
+            {
+                /* Phase 1 (7.1-style): dense PROBE at the primary address only,
+                 * no spray/prediction. Easy NATs connect here, as fast as 7.1. */
+                time_t naive_elapsed = now - scan->punch_start_time;
+                if ( naive_elapsed >= PUNCH_NAIVE_SECS )
+                {
+                    /* Naive window closed without a direct link: escalate to the
+                     * enhanced phase (spray + prediction + symmetric-aware rounds). */
+                    scan->punch_phase = 1;
+                    scan->punch_round = 0;
+                    scan->punch_round_time = now;
+                    traceEvent(TRACE_INFO,
+                               "naive punch window closed for %s - enabling enhanced",
+                               PEER_ID(mac_tmp, scan));
+                    punch_round(eee, scan);
+                    eee->punch_round_reg = 1;
+                    send_register_super(eee, &eee->supernode, 1, 0, NULL);
+                    send_query_peer(eee, scan->mac_addr);
+                }
+                else if ( (now - scan->punch_round_time) >= PUNCH_NAIVE_INTERVAL )
+                {
+                    scan->punch_round_time = now;
+                    punch_naive_probe(eee, scan);
+                }
+            }
+            /* Phase 2 (enhanced): existing spray/prediction round cadence. */
+            else if ( (now - scan->punch_round_time) >= PUNCH_ROUND_INTERVAL )
             {
                 if ( scan->punch_round >= punch_rounds_for(eee, scan) - 1 )
                 {
@@ -4918,6 +4966,7 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
     pending->punch_round_time = 0;
+    pending->punch_phase = 0;
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */

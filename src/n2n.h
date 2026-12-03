@@ -278,6 +278,7 @@ struct peer_info {
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint8_t             punch_phase;       /* 0=naive 7.1-style dense probe, 1=enhanced spray/prediction */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     time_t              punch_answer_at;   /* edge: last extra punch round answering this peer's PROBE (DCUtR) */
