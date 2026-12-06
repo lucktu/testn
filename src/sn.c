@@ -1966,10 +1966,13 @@ static ssize_t sn_send_to_peer(n2n_sn_t * sss,
                 sendto_sock(sss, &peer->last_reg_sock, pktbuf, pktsize);
             }
 
-            /* NAT3/4: spray neighbouring ports so relayed data keeps carving
-             * mappings and eventually lands on the peer's real one. */
+            /* NAT3/4 + unknown: spray neighbouring ports so relayed data keeps
+             * carving mappings and eventually lands on the peer's real one.
+             * An unknown verdict is treated as a normal hard-to-punch NAT (it is
+             * most often port-restricted/symmetric in disguise). */
             if ((peer->nat_type == N2N_NAT_SYMMETRIC ||
-                 peer->nat_type == N2N_NAT_PORT_RESTRICT) &&
+                 peer->nat_type == N2N_NAT_PORT_RESTRICT ||
+                 peer->nat_type == N2N_NAT_UNKNOWN) &&
                 peer->sock.port != 0 &&
                 peer->sock.addr.v4[0] != 127 &&
                 (peer->last_fwd_spray == 0 ||

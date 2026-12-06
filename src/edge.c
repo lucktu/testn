@@ -1880,9 +1880,6 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     traceEvent(TRACE_INFO, "naive punch started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
     punch_naive_probe(eee, peer); /* first dense probe at the known address */
-    eee->punch_round_reg = 1; /* round re-registration refreshes the handoff */
-    send_register_super(eee, &eee->supernode, 1, 0, NULL);
-    send_query_peer(eee, peer->mac_addr);
 }
 
 /** Drive the two-phase punch: phase 1 dense 7.1-style probing, then phase 2
@@ -2892,15 +2889,14 @@ static void nat_classify( n2n_edge_t * eee )
                        eee->nat_seen_sn2.family == AF_INET &&
                        eee->nat_seen_sn_cross.port != eee->nat_seen_sn2.port );
 
-    /* Brother on a distinct IP: no lport+1 twin probe is sent, so the cross-IP
-     * observation is the arbiter. Same port toward both IPs => endpoint-
-     * independent mapping (cone family); a different port => symmetric. */
+    /* Brother on a distinct IP: when its echo actually arrived, the cross-IP
+     * observation is the NAT3/NAT4 arbiter. Until then, or with no brother, the
+     * within-IP twin (reuse2) arbitrates — never strand the verdict as unknown. */
     int cross_brother = nat_cross_brother_available( eee );
+    int cross_ready = ( cross_brother &&
+                        eee->nat_seen_sn_cross.family == AF_INET );
 
-    if ( cross_brother && eee->nat_seen_sn_cross.family != AF_INET )
-        return; /* wait for the brother's echo before deciding */
-
-    if ( cross_brother )
+    if ( cross_ready )
         new_type = cross_diff ? N2N_NAT_SYMMETRIC
                   : ( eee->fc_seen ? N2N_NAT_FULL_CONE
                     : ( eee->nat_bounce_seen ? N2N_NAT_RESTRICTED
@@ -3215,8 +3211,8 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
              * NAT3/NAT4 arbiter only while no cross-IP brother is known. */
             send_register_super( eee, &(eee->supernode), 0, 2, NULL );
             /* Skip the lport+1 twin probe when a brother on a distinct IP is
-             * known: the cross-IP probe already arbitrates NAT3/NAT4, and the
-             * extra packet would only open another mapping on symmetric NATs. */
+             * known: the cross-IP probe arbitrates NAT3/NAT4; an unknown verdict
+             * is fine and handled as a normal (hard-to-punch) NAT downstream. */
             if ( !nat_cross_brother_available( eee ) &&
                  eee->supernode.family == AF_INET &&
                  eee->supernode.port != 0xFFFF )
