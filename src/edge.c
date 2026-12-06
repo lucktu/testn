@@ -1700,6 +1700,14 @@ static void send_probe_ack( n2n_edge_t * eee,
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
+/* Unknown NAT is treated exactly like NAT4 (symmetric): the mapping may be
+ * endpoint-dependent, so use the stronger punch parameters rather than
+ * assuming an easy NAT. */
+static int nat_is_hard( uint8_t nat_type )
+{
+    return ( nat_type == N2N_NAT_SYMMETRIC || nat_type == N2N_NAT_UNKNOWN );
+}
+
 /* ---- Symmetric-NAT port prediction --------------------------------------------
  * The SN reports a peer's public IPv4 socket; a symmetric NAT allocates a new
  * source port per destination, so that port drifts. When consecutive SN
@@ -1709,14 +1717,14 @@ static int is_empty_ip_address( const n2n_sock_t * sock );
  */
 static unsigned punch_rounds_for( const n2n_edge_t * eee, const struct peer_info * peer )
 {
-    if ( eee->nat_type == N2N_NAT_SYMMETRIC || peer->nat_type == N2N_NAT_SYMMETRIC )
+    if ( nat_is_hard( eee->nat_type ) || nat_is_hard( peer->nat_type ) )
         return PUNCH_ROUNDS_SYM;
     return PUNCH_ROUNDS;
 }
 
 static unsigned punch_retry_limit_for( const n2n_edge_t * eee, const struct peer_info * peer )
 {
-    if ( eee->nat_type == N2N_NAT_SYMMETRIC || peer->nat_type == N2N_NAT_SYMMETRIC )
+    if ( nat_is_hard( eee->nat_type ) || nat_is_hard( peer->nat_type ) )
         return PUNCH_RETRY_LIMIT_SYM;
     return PUNCH_RETRY_LIMIT;
 }
@@ -1816,8 +1824,8 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
                          !is_empty_ip_address(&peer->sock6));
     int v4_punchable = (peer->sock.family == AF_INET && eee->udp_sock != -1 &&
                         peer->sock.addr.v4[0] != 127);
-    int sym_side = (eee->nat_type == N2N_NAT_SYMMETRIC ||
-                    peer->nat_type == N2N_NAT_SYMMETRIC);
+    int sym_side = ( nat_is_hard( eee->nat_type ) ||
+                     nat_is_hard( peer->nat_type ) );
     int use_pred = (peer->pred_port != 0 && peer->punch_round < 2);
 
     if ( we_have_ipv6 && peer_has_ipv6 ) {
@@ -2018,10 +2026,11 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
     }
 }
 
-#define KEEPALIVE_IDLE_SECONDS   8    /* send probe after this many seconds of silence */
-#define KEEPALIVE_RETRY_INTERVAL  2   /* seconds between retries */
+#define KEEPALIVE_IDLE_SECONDS   12   /* send probe after this many seconds of silence (7.1 parity) */
+#define KEEPALIVE_RETRY_INTERVAL  4   /* seconds between retries (7.1 parity) */
 #define KEEPALIVE_MAX_FAILS       3   /* fall back to relay after this many consecutive failures */
-#define KEEPALIVE_TOTAL_TIMEOUT   (KEEPALIVE_IDLE_SECONDS + KEEPALIVE_RETRY_INTERVAL * KEEPALIVE_MAX_FAILS)  /* 14s */
+#define KEEPALIVE_TOTAL_TIMEOUT   (KEEPALIVE_IDLE_SECONDS + KEEPALIVE_RETRY_INTERVAL * KEEPALIVE_MAX_FAILS)  /* 24s (7.1 formula) */
+#define FAST_P2P_FAIL_SECONDS     6   /* sec: P2P silent this long -> use relay immediately (7.1 parity) */
 #define P2P_EST_GRACE           1    /* sec: after P2P established, keep relay for this long */
 
 static void update_peer_address(n2n_edge_t * eee,
@@ -2047,11 +2056,15 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
 
         /* direct_seen is updated only by direct P2P packets (handle_PACKET). */
         if (scan->direct_seen > 0) {
-            if ((now - scan->direct_seen) < KEEPALIVE_IDLE_SECONDS) {
+            time_t direct_idle = now - scan->direct_seen;
+            if (direct_idle < KEEPALIVE_IDLE_SECONDS) {
                 /* Recent direct traffic: peer is alive, skip probe */
                 scan = next;
                 continue;
             }
+            /* Judge P2P liveness by direct packets only: relayed traffic must not
+             * keep a dead direct path looking alive (7.1 parity). */
+            idle = direct_idle;
         } else {
             /* Relay peer: idle > 60s -> re-query the SN; gaming mode sends GARP every 10s to keep NAT fresh. */
              if (eee->enable_gaming_mode && idle >= 10 &&
@@ -2085,11 +2098,8 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
             continue;
         }
 
-        /* Skip keepalive if this peer has received any traffic recently */
-        if (idle < KEEPALIVE_IDLE_SECONDS) {
-            scan = next;
-            continue;
-        }
+        /* Reaching here means this peer has an established P2P path that has been
+         * silent for >= KEEPALIVE_IDLE_SECONDS (judged by direct_seen). */
 
         /* Determine which address to use for keepalive (prefer IPv4 if available) */
         /* Note: each peer only has ONE active address (either IPv4 or IPv6) */
@@ -2890,13 +2900,19 @@ static void nat_classify( n2n_edge_t * eee )
                        eee->nat_seen_sn_cross.port != eee->nat_seen_sn2.port );
 
     /* Brother on a distinct IP: when its echo actually arrived, the cross-IP
-     * observation is the NAT3/NAT4 arbiter. Until then, or with no brother, the
-     * within-IP twin (reuse2) arbitrates — never strand the verdict as unknown. */
+     * observation is the NAT3/NAT4 arbiter. Until then the twin fallback cannot
+     * arbitrate: the lport+1 probe is disabled with a brother, so a symmetric
+     * NAT reads as port-restricted/full-cone and loses the hard-NAT punch
+     * parameters. Keep UNKNOWN (punched as a hard NAT) until the cross echo lands. */
     int cross_brother = nat_cross_brother_available( eee );
     int cross_ready = ( cross_brother &&
-                        eee->nat_seen_sn_cross.family == AF_INET );
+                        eee->nat_seen_sn_cross.family == AF_INET &&
+                        eee->nat_seen_sn2.family == AF_INET );
+    int cross_pending = ( cross_brother && !cross_ready && !eee->fc_seen );
 
-    if ( cross_ready )
+    if ( cross_pending )
+        new_type = N2N_NAT_UNKNOWN;
+    else if ( cross_ready )
         new_type = cross_diff ? N2N_NAT_SYMMETRIC
                   : ( eee->fc_seen ? N2N_NAT_FULL_CONE
                     : ( eee->nat_bounce_seen ? N2N_NAT_RESTRICTED
@@ -2938,7 +2954,8 @@ static void nat_classify( n2n_edge_t * eee )
 
     /* A partial observation set derives UNKNOWN — never let that erase a verdict
      * the edge already holds (a real mapping change reset nat_type itself). */
-    if ( new_type == N2N_NAT_UNKNOWN && eee->nat_type != N2N_NAT_UNKNOWN )
+    if ( new_type == N2N_NAT_UNKNOWN && eee->nat_type != N2N_NAT_UNKNOWN &&
+         !cross_pending )
         return;
 
     if ( new_type == eee->nat_type )
@@ -3402,7 +3419,18 @@ static int find_peer_destination(n2n_edge_t * eee,
                 break;
             }
 
-            /* Not probing => P2P alive; use the direct address regardless of direct_seen age. */
+            /* Fast fail (7.1 parity): P2P silent beyond FAST_P2P_FAIL_SECONDS means the
+             * direct path is likely dead (peer NAT remapped / WiFi switch). Switch to
+             * relay at once instead of pouring packets into a dead path. Judged by
+             * direct_seen so relayed traffic cannot mask the dead direct link. */
+            if ((now - scan->direct_seen) > FAST_P2P_FAIL_SECONDS) {
+                traceEvent(TRACE_DEBUG, "find_peer_destination: %s P2P silent %lus, fast fail to relay",
+                           PEER_ID(mac_buf, scan),
+                           (unsigned long)(now - scan->direct_seen));
+                break;
+            }
+
+            /* P2P heard within the fast-fail window: use the direct address. */
             if (scan->sock.family == AF_INET && eee->udp_sock != -1) {
                 memcpy(destination, &scan->sock, sizeof(n2n_sock_t));
             } else if (scan->sock6.family == AF_INET6 && eee->udp_sock6 != -1) {
@@ -5486,7 +5514,13 @@ process_n2n_packet:
                 if ( !eee->use_ws && answer &&
                      (now - answer->punch_answer_at) >= PUNCH_ANSWER_INTERVAL ) {
                     answer->punch_answer_at = now;
-                    punch_round(eee, answer);
+                    /* Two-phase parity: answer with a plain probe during the
+                     * naive window; only an already-enhanced peer gets a spray
+                     * round. */
+                    if ( answer->punch_phase >= 1 )
+                        punch_round(eee, answer);
+                    else
+                        punch_naive_probe(eee, answer);
                 }
             }
             PEERS_UNLOCK(eee);
@@ -6237,7 +6271,12 @@ process_n2n_packet:
                             {
                                 if ( sock_equal( &sender, &eee->sn_query ) == 0 )
                                 {
-                                    eee->nat_seen_sn2 = ra.sock;
+                                    /* sn2 is a distinct IP (brother or second -l):
+                                     * this is a cross-IP sample, not a second
+                                     * same-SN sample. nat_seen_sn2 must stay the
+                                     * twin probe's main-SN observation, else
+                                     * cross_diff compares two sn2 samples. */
+                                    eee->nat_seen_sn_cross = ra.sock;
                                     nat_classify( eee );
                                 }
                                 else
