@@ -2967,16 +2967,13 @@ static void nat_classify( n2n_edge_t * eee )
 
     traceEvent( TRACE_NORMAL, "NAT type (RFC 3489): %s -> %s", old, new );
 
-    /* Push the fresh NAT type to the SN right away so its relay-eligibility
-     * decision never lags. The SN alone decides who relays (PEER_INFO RELAY). */
+    /* Push the fresh NAT type to the serving SN right away so its
+     * relay-eligibility decision never lags. Never push to sn2: it is a
+     * QUERY_ONLY lookup channel that holds no record of us, and a second
+     * force_new_cookie send here would overwrite last_cookie, making the
+     * serving SN's ACK unmatched and the brother's ACK look like ours. */
     if ( eee->supernode.family != 0 )
         send_register_super( eee, &(eee->supernode), 1, 0, NULL );
-    /* Never contact sn2 while the full-cone stranger window (fc_window) is still
-     * open — that first contact would close it and break its N2NF probes. */
-    if ( !eee->fc_window &&
-         eee->sn_query.family != 0 &&
-         memcmp( &eee->sn_query, &eee->supernode, sizeof(eee->sn_query) ) != 0 )
-        send_register_super( eee, &(eee->sn_query), 1, 0, NULL );
 }
 
 /* A helper-source packet proves the NAT filter is not port-restricted. A frozen
@@ -6223,10 +6220,19 @@ process_n2n_packet:
                         /* NAT detection is IPv4-only: a family flip is not an address change */
                         if ( ra.sock.family == AF_INET && !bad_obs )
                         {
-                            /* Store our public address as seen by the SN; log on change */
-                            n2n_sock_t old_pub = eee->my_public_sock;
-                            eee->my_public_sock = ra.sock;
+                            /* Only the serving supernode speaks for our public mapping.
+                             * A brother/second-SN ACK reports the mapping toward ITS
+                             * address; for a symmetric NAT that port differs by design.
+                             * Adopting it would wipe the NAT verdict and re-arm probing. */
+                            int from_serving_sn =
+                                ( sock_equal( &sender, &eee->supernode ) == 0 ) ||
+                                ( eee->supernode_alt.family != 0 &&
+                                  sock_equal( &sender, &eee->supernode_alt ) == 0 );
                             int suppress_ack = 0; /* fixed-port restore: keep verdict, skip observations */
+                            n2n_sock_t old_pub = eee->my_public_sock;
+
+                            if ( from_serving_sn )
+                                eee->my_public_sock = ra.sock;
                             if (old_pub.family != 0 &&
                                 sock_equal(&old_pub, &eee->my_public_sock) != 0)
                             {
@@ -6266,22 +6272,19 @@ process_n2n_packet:
                                 }
                             }
 
-                            /* Attribute the first observation by sender; skip the suppressed restoral ACK */
+                            /* Attribute the observation; skip the suppressed restoral ACK */
                             if ( !suppress_ack )
                             {
-                                if ( sock_equal( &sender, &eee->sn_query ) == 0 )
-                                {
-                                    /* sn2 is a distinct IP (brother or second -l):
-                                     * this is a cross-IP sample, not a second
-                                     * same-SN sample. nat_seen_sn2 must stay the
-                                     * twin probe's main-SN observation, else
-                                     * cross_diff compares two sn2 samples. */
-                                    eee->nat_seen_sn_cross = ra.sock;
-                                    nat_classify( eee );
-                                }
-                                else
+                                if ( from_serving_sn )
                                 {
                                     eee->nat_seen_sn1 = ra.sock;
+                                    nat_classify( eee );
+                                }
+                                else if ( sock_equal( &sender, &eee->sn_query ) == 0 )
+                                {
+                                    /* Cross-IP sample (brother or second -l):
+                                     * arbiter only, never the public mapping. */
+                                    eee->nat_seen_sn_cross = ra.sock;
                                     nat_classify( eee );
                                 }
                             }
