@@ -497,6 +497,12 @@ struct n2n_edge
 
     size_t              sn_idx;
     size_t              sn_num;
+    /* Punch-time sn2 parking: while a punch is active the edge behaves as if
+     * only sn1 exists (no cross-IP probes, no failover to the brother). */
+    int                 sn2_deferred;
+    time_t              sn2_park_start;  /* when the current punch epoch parked sn2 */
+    size_t              sn_num_saved;
+    n2n_sock_t          sn_query_saved;
     n2n_sn_name_t       sn_ip_array[N2N_EDGE_NUM_SUPERNODES];
     n2n_auth_t          sn_tokens[N2N_EDGE_NUM_SUPERNODES];
     int                 token_configured;

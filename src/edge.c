@@ -79,6 +79,7 @@
 #define PUNCH_ANSWER_INTERVAL           5    /* sec: throttle for answering a peer's PROBE with an extra round */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
+#define PUNCH_SN2_MAX_PARK_SECS         60   /* sec: at most this long after a punch epoch starts, sn2 returns */
 #define P2P_DISPLAY_DIRECT_SECS         60   /* sec: a direct frame this recent lists the peer under P2P_with */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
 
@@ -2876,6 +2877,9 @@ static void nat_classify( n2n_edge_t * eee )
     uint8_t new_type;
     int pub1, pub2;
 
+    if ( eee->sn2_deferred )
+        return; /* punching: verdict frozen, no probing/classification while sn2 is parked */
+
     if ( eee->nat_final )
         return; /* frozen: the verdict cannot change again in this mapping */
 
@@ -3121,6 +3125,77 @@ static void nat_autorecover( n2n_edge_t * eee )
     eee->last_register_req = now;
 }
 
+/* Any peer still punching, or still holding a scheduled retry (the 40s gap
+ * after a failed round), counts as "punching": sn2 must stay parked through
+ * that gap or it would be restored and re-parked on every retry. */
+static int peer_punch_pending( const n2n_edge_t * eee, time_t now )
+{
+    const struct peer_info * p;
+    for ( p = eee->pending_peers; p; p = p->next )
+        if ( ( p->punch_start_time != 0 && !p->punch_failed ) ||
+             ( p->punch_failed &&
+               p->punch_retry_count < punch_retry_limit_for( eee, p ) ) ||
+             ( p->punch_start_time == 0 && !p->punch_failed &&
+               p->lan_punch_start != 0 && !p->lan_punch_done &&
+               ( now - p->lan_punch_start ) < 10 ) )
+            return 1;
+    for ( p = eee->known_peers; p; p = p->next )
+        if ( ( p->punch_start_time != 0 && !p->punch_failed ) ||
+             ( p->punch_failed &&
+               p->punch_retry_count < punch_retry_limit_for( eee, p ) ) )
+            return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Punch-time sn2 parking. The ACK-learned brother is only a NAT cross-IP
+ * query channel, but its probes/ACKs share this edge's UDP socket, NAT
+ * mapping and ACK state machine. While any punch is pending we park it so
+ * the edge behaves exactly like a single-supernode deployment. sn2 returns
+ * the moment punching ends, or at the latest PUNCH_SN2_MAX_PARK_SECS after
+ * the epoch began, so NAT classification can start in parallel then. */
+static void sn2_defer_tick( n2n_edge_t * eee, time_t now )
+{
+    int pending = peer_punch_pending( eee, now );
+    int active;
+
+    if ( !pending )
+        eee->sn2_park_start = 0;   /* punch epoch over: the next one gets a fresh cap */
+
+    /* Park while punching, but never longer than PUNCH_SN2_MAX_PARK_SECS after
+     * the epoch began: after that, NAT classification may run in parallel. */
+    active = ( eee->sn_idx == 0 ) && pending &&
+             ( eee->sn2_park_start == 0 ||
+               ( now - eee->sn2_park_start ) < PUNCH_SN2_MAX_PARK_SECS );
+
+    if ( active && !eee->sn2_deferred )
+    {
+        eee->sn2_deferred = 1;
+        eee->sn2_park_start = now;
+        eee->sn_num_saved = eee->sn_num;
+        eee->sn_query_saved = eee->sn_query;
+        eee->sn_ask_backup = 0;
+        eee->sn_num = 1;   /* sn1 is the only supernode while punching */
+        memset( &(eee->sn_query), 0, sizeof(n2n_sock_t) );
+        eee->nat_probe_pending = 0;
+        memset( &(eee->nat_seen_sn_cross), 0, sizeof(n2n_sock_t) );
+        traceEvent( TRACE_NORMAL,
+                    "Punch active: sn2 parked, sn1 is the only supernode" );
+    }
+    else if ( !active && eee->sn2_deferred )
+    {
+        eee->sn2_deferred = 0;
+        eee->sn_num = eee->sn_num_saved;
+        eee->sn_query = eee->sn_query_saved;
+        eee->sn_num_saved = 0;
+        memset( &(eee->sn_query_saved), 0, sizeof(n2n_sock_t) );
+        memset( &(eee->nat_seen_sn_cross), 0, sizeof(n2n_sock_t) );
+        if ( eee->sn_num > 1 )
+            traceEvent( TRACE_NORMAL,
+                        "sn2 restored for NAT classification" );
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* update_supernode_reg: supernode periodic registration + failover.
  * Flow: sn1 fails 3x -> ask_backup (dual probe sn1-old + sn2); sn2 ACK carries
@@ -3129,6 +3204,8 @@ static void nat_autorecover( n2n_edge_t * eee )
 static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
 {
     n2n_sock_str_t sockbuf;
+
+    sn2_defer_tick( eee, nowTime );
 
     /* Phase 1: sn_all_failed cooldown -> every 5 min, restart ask_backup. */
     if ( eee->sn_all_failed && eee->sn_idx == 0 &&
@@ -3140,8 +3217,11 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
         if ( eee->re_resolve_supernode_ip )
         {
             eee->sn_ask_backup = 1;
+            /* One fresh cookie shared by both probes: a second force_new_cookie
+             * here would overwrite last_cookie and make sn2's reply (the one
+             * carrying sn1's newest address) permanently unmatched. */
             send_register_super( eee, &(eee->sn_query), 1, 0, NULL );
-            send_register_super( eee, &(eee->supernode), 1, 0, NULL );
+            send_register_super( eee, &(eee->supernode), 0, 0, NULL );
             traceEvent(TRACE_WARNING, "sn_all_failed cooldown: re-probing sn2 (%s)",
                        sn_is_ack_brother( eee, eee->sn_query_index )
                        ? eee->sn_bak_masked
@@ -3163,7 +3243,7 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
 
     /* Phase 2: ask_backup mode -> every 30s dual probe, count via sup_attempts.
      * 3 failed rounds (90s) -> switch to the failover target. */
-    if ( eee->sn_ask_backup && !eee->use_ws )
+    if ( eee->sn_ask_backup && !eee->use_ws && !eee->sn2_deferred )
     {
         if ( nowTime > eee->last_register_req + 30 )
         {
@@ -3198,6 +3278,7 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
      * changes; skipped during failover; waits for Test I. */
     if ( !eee->use_ws && eee->sn_idx == 0 &&
          !eee->sn_ask_backup && !eee->sn_all_failed &&
+         !eee->sn2_deferred &&
          eee->supernode.family != 0 &&
          eee->nat_seen_sn1.family == AF_INET &&
          !eee->nat_final )
@@ -6118,9 +6199,17 @@ process_n2n_packet:
                                                    (eee->supernode_alt.family == AF_INET6 ? 1 : 0);
                         }
 
-                        /* Insert the backup SN name after sn1 so failover works without a second -l; keep user -l entries last */
+                        /* Insert the backup SN name after sn1 so failover works without a second -l; keep user -l entries last.
+                         * Only the serving SN may teach us a brother: in ask_backup/cooldown the reply
+                         * from sn_query carries the brother's own -b text, not our sn1's, and
+                         * sn_ak_parsed is one-shot so a wrong learn would be permanent. */
+                        int sn_bak_from_serving =
+                            ( sock_equal( &sender, &eee->supernode ) == 0 ) ||
+                            ( eee->supernode_alt.family != 0 &&
+                              sock_equal( &sender, &eee->supernode_alt ) == 0 );
                         if (eee->sn_idx == 0 && ra.sn_bak_str_len > 0 &&
-                            !eee->sn_ak_parsed)
+                            !eee->sn_ak_parsed && sn_bak_from_serving &&
+                            !eee->sn2_deferred)
                         {
                             char bakstr[N2N_EDGE_SN_HOST_SIZE];
                             size_t blen = ra.sn_bak_str_len;
