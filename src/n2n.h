@@ -278,7 +278,6 @@ struct peer_info {
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
-    uint8_t             punch_phase;       /* 0=naive 7.1-style dense probe, 1=enhanced spray/prediction */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     time_t              punch_answer_at;   /* edge: last extra punch round answering this peer's PROBE (DCUtR) */
@@ -497,10 +496,10 @@ struct n2n_edge
 
     size_t              sn_idx;
     size_t              sn_num;
-    /* Punch-time sn2 parking: while a punch is active the edge behaves as if
-     * only sn1 exists (no cross-IP probes, no failover to the brother). */
+    /* Punch-time sn2 parking: while a punch is pending the edge behaves like a
+     * single-supernode deployment (same twin NAT probing, no brother traffic);
+     * the brother only refines NAT classification after punching. */
     int                 sn2_deferred;
-    time_t              sn2_park_start;  /* when the current punch epoch parked sn2 */
     size_t              sn_num_saved;
     n2n_sock_t          sn_query_saved;
     n2n_sn_name_t       sn_ip_array[N2N_EDGE_NUM_SUPERNODES];
@@ -654,6 +653,9 @@ struct n2n_edge
     size_t              super_rx_bytes;
     size_t              p2p_tx_bytes;
     size_t              p2p_rx_bytes;
+
+    /* Keepalive data-flow detection: snapshot of p2p_rx_bytes at last check. */
+    size_t              last_p2p_rx;
 
     volatile int        keep_running;
 
