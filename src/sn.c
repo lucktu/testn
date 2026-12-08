@@ -2820,16 +2820,15 @@ static void send_fc_probe_request( n2n_sn_t *sss,
         }
     }
     /* Fallback: brother table has no live little brother (or it registered
-     * only on IPv6) — use our [-b] address directly. */
-    if ( !sent && sss->backup_addr_text[0] != '\0' )
+     * only on IPv6) — use our [-b] address directly. Packet path: use the
+     * cached resolution only; the brother_reg tick keeps it warm. Never
+     * resolve here — getaddrinfo() can block the whole SN for seconds on a
+     * slow DNS exactly when edges are registering and waiting for ACKs. */
+    if ( !sent && sss->backup_resolved_valid &&
+         sss->backup_resolved.family == AF_INET )
     {
-        n2n_sock_t bs;
-        if ( resolve_my_brother_addr( sss, &bs, now ) == 0 &&
-             bs.family == AF_INET )
-        {
-            sendto_sock( sss, &bs, pkt, sizeof(pkt) );
-            sent = 1;
-        }
+        sendto_sock( sss, &sss->backup_resolved, pkt, sizeof(pkt) );
+        sent = 1;
     }
     if ( sent )
     {
@@ -4182,17 +4181,21 @@ static int process_udp( n2n_sn_t * sss,
                 int is_little = 0;
                 if ( reg.aflags & N2N_AFLAGS_BROTHER_REPLY )
                 {
-                    n2n_sock_t backup_addr;
-                    if ( resolve_my_brother_addr( sss, &backup_addr, now ) == 0 &&
-                         sender_n2n.family == backup_addr.family )
+                    /* Packet path: compare against the cached resolution only
+                     * — the brother_reg tick keeps it warm; never resolve in
+                     * a packet handler. */
+                    const n2n_sock_t *backup_addr = sss->backup_resolved_valid
+                                                    ? &sss->backup_resolved : NULL;
+                    if ( backup_addr &&
+                         sender_n2n.family == backup_addr->family )
                     {
                         if ( sender_n2n.family == AF_INET &&
-                             memcmp( sender_n2n.addr.v4, backup_addr.addr.v4, IPV4_SIZE ) == 0 &&
-                             sender_n2n.port == backup_addr.port )
+                             memcmp( sender_n2n.addr.v4, backup_addr->addr.v4, IPV4_SIZE ) == 0 &&
+                             sender_n2n.port == backup_addr->port )
                             is_little = 1;
                         else if ( sender_n2n.family == AF_INET6 &&
-                                  memcmp( sender_n2n.addr.v6, backup_addr.addr.v6, IPV6_SIZE ) == 0 &&
-                                  sender_n2n.port == backup_addr.port )
+                                  memcmp( sender_n2n.addr.v6, backup_addr->addr.v6, IPV6_SIZE ) == 0 &&
+                                  sender_n2n.port == backup_addr->port )
                             is_little = 1;
                     }
                 }
@@ -5019,6 +5022,19 @@ if (argc > 1 && argv[1][0] != '-' && access(argv[1], R_OK) == 0) {
         exit(-2);
     }
     traceEvent( TRACE_NORMAL, "supernode is listening on UDP %u (management)", sss.mgmt_port );
+
+    /* Warm the brother resolution cache BEFORE serving packets: with a slow
+     * DNS this one-time stall happens while no edge is waiting for an ACK,
+     * instead of inside the first brother_reg tick among edge registrations. */
+    if ( sss.backup_addr_text[0] )
+    {
+        n2n_sock_t warm;
+        if ( resolve_my_brother_addr( &sss, &warm, time(NULL) ) == 0 )
+            traceEvent( TRACE_NORMAL, "Brother supernode pre-resolved" );
+        else
+            traceEvent( TRACE_WARNING, "Brother supernode address not resolvable yet, will retry in background" );
+    }
+
     traceEvent(TRACE_NORMAL, "supernode started");
 
 #if defined(N2N_HAVE_DAEMON)
@@ -5465,6 +5481,9 @@ static int resolve_my_brother_addr( n2n_sn_t *sss, n2n_sock_t *out, time_t now )
         else
         {
             sss->backup_resolved_valid = 0;
+            /* Negative cache too: a failing/slow DNS must not turn every
+             * packet-path check into a blocking getaddrinfo() retry loop. */
+            sss->backup_resolved_time  = now;
         }
     }
     if ( !sss->backup_resolved_valid ) return -1;

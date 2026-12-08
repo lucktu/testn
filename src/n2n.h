@@ -502,6 +502,11 @@ struct n2n_edge
     int                 sn2_deferred;
     size_t              sn_num_saved;
     n2n_sock_t          sn_query_saved;
+    /* The ACK-learned brother's text is stored at once, but its sock is
+     * resolved only on an idle tick: getaddrinfo() can block for seconds on
+     * a slow DNS and must never run mid-punch. */
+    int                 sn2_resolve_pending;
+    time_t              sn2_resolve_retry_at;
     n2n_sn_name_t       sn_ip_array[N2N_EDGE_NUM_SUPERNODES];
     n2n_auth_t          sn_tokens[N2N_EDGE_NUM_SUPERNODES];
     int                 token_configured;

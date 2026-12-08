@@ -3081,6 +3081,27 @@ static void sn2_defer_tick( n2n_edge_t * eee, time_t now )
 {
     int active = ( eee->sn_idx == 0 ) && peer_punch_pending( eee, now );
 
+    /* Resolve the learned brother sock only while idle: getaddrinfo() can
+     * block for seconds on a slow DNS and must never run mid-punch (nor
+     * while parked — sn_query is intentionally cleared then). On failure
+     * back off 30s instead of spinning. */
+    if ( !active && eee->sn2_resolve_pending &&
+         eee->sn_num > 1 && eee->sn_query.family == 0 &&
+         now >= eee->sn2_resolve_retry_at )
+    {
+        if ( supernode2addr( &(eee->sn_query), eee->sn_af,
+                             eee->sn_ip_array[1] ) == 0 )
+        {
+            eee->sn2_resolve_pending = 0;
+            traceEvent( TRACE_NORMAL, "Brother supernode resolved: %s",
+                        eee->sn_bak_masked );
+        }
+        else
+        {
+            eee->sn2_resolve_retry_at = now + 30;
+        }
+    }
+
     if ( active && !eee->sn2_deferred )
     {
         eee->sn2_deferred = 1;
@@ -3091,8 +3112,9 @@ static void sn2_defer_tick( n2n_edge_t * eee, time_t now )
         memset( &(eee->sn_query), 0, sizeof(n2n_sock_t) );
         eee->nat_probe_pending = 0;
         memset( &(eee->nat_seen_sn_cross), 0, sizeof(n2n_sock_t) );
-        traceEvent( TRACE_NORMAL,
-                    "Punch active: sn2 parked, NAT probed via sn1 only" );
+        if ( eee->sn_num_saved > 1 )   /* nothing to park on a single-SN edge */
+            traceEvent( TRACE_NORMAL,
+                        "Punch active: sn2 parked, NAT probed via sn1 only" );
     }
     else if ( !active && eee->sn2_deferred )
     {
@@ -6140,9 +6162,13 @@ process_n2n_packet:
                                  * the user's own extra -l entries (shifted to index 2+). */
                                 eee->sn_query_index = 1;
                                 memset(&(eee->sn_query), 0, sizeof(n2n_sock_t));
-                                supernode2addr( &(eee->sn_query), eee->sn_af,
-                                                eee->sn_ip_array[1] );
                                 eee->sn_ack_backup[1] = 1; /* slot 1 now holds the ACK-learned brother */
+                                /* Defer the sock resolution to an idle tick:
+                                 * getaddrinfo() can block the edge for seconds
+                                 * on a slow DNS right when punching starts;
+                                 * sn2_defer_tick resolves only while idle. */
+                                eee->sn2_resolve_pending = 1;
+                                eee->sn2_resolve_retry_at = 0;
                                 /* The address exists twice: the raw copy (sn_ip_array[1], used for
                                  * traffic) and a masked display copy (sn_bak_masked) for logs. */
                                 {
