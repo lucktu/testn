@@ -4508,10 +4508,13 @@ static int process_udp( n2n_sn_t * sss,
                                    find_peer_by_mac(sss->edges, reg.edgeMac),
                                    cmn.community, is_new_edge == 3 );
 
-        /* New edge (==1) or recreated mapping (==3) gets one full-cone probe
-         * chance; ==2 (NAT type change, same address) does NOT re-probe:
-         * the mapping never changed, an out-of-window probe buys nothing. */
-        if ( is_new_edge == 1 || is_new_edge == 3 || (reg.aflags & N2N_AFLAGS_NAT_REPROBE) )
+        /* Full-cone probing is now EDGE-DRIVEN: a brand-new edge (==1) or one
+         * whose mapping was just recreated (==3) is inside its punch window,
+         * and the brother's N2NF probes landing on its public port measurably
+         * disturb hole-punching (dead-brother A/B, 2026-12-09). The edge sets
+         * N2N_AFLAGS_NAT_REPROBE itself once punching is done; keep honoring
+         * that flag (and the manual mgmt re-probe) here. */
+        if ( reg.aflags & N2N_AFLAGS_NAT_REPROBE )
             send_fc_probe_request( sss, reg.edgeMac, &(ack.sock), now );
 
         /* Remember the edge's relay stance so find_community_relay can prefer

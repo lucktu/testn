@@ -3131,6 +3131,12 @@ static void sn2_defer_tick( n2n_edge_t * eee, time_t now )
             eee->nat_final = 0;
             eee->nat_sym_tries = 0;
             eee->nat_probe_pending = 0;
+            /* Also (re-)arm the brother's full-cone probes: the SN no longer
+             * probes brand-new edges (probes landing on our public port
+             * disturb the punch window we just left), so we request them
+             * ourselves now that punching is over. One-shot on the next
+             * registration; no-op on supernodes without -b. */
+            eee->nat_reprobe = 1;
             traceEvent( TRACE_NORMAL,
                         "Punch done: sn2 restored, NAT re-check via cross-IP" );
         }
