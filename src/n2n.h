@@ -268,6 +268,7 @@ struct peer_info {
     char                os_name[16];
     uint32_t            assigned_ip;
     time_t              punch_start_time;
+    time_t              last_punch_probe;  /* edge: last PROBE/round sent within this attempt */
     uint8_t             punch_failed;
     time_t              punch_reset_time;
     time_t              lan_punch_start;   /* when LAN punch started, 0=not started */
@@ -276,11 +277,9 @@ struct peer_info {
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
-    uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
-    time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint8_t             punch_round;       /* edge: spray-round counter within a retry attempt */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
-    time_t              punch_answer_at;   /* edge: last extra punch round answering this peer's PROBE (DCUtR) */
     uint16_t            obs_port[P2P_OBS_SLOTS]; /* edge: peer's SN-side public port history */
     uint32_t            obs_ip;            /* edge: IPv4 the ring belongs to (0 = none yet) */
     uint8_t             obs_count;         /* edge: valid entries in obs_port */
