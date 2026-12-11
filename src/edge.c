@@ -1912,42 +1912,65 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             }
         }
 
-        if ( scan->punch_start_time != 0 && !scan->punch_failed )
+        if ( scan->punch_start_time != 0 && !scan->punch_failed &&
+             (now - scan->punch_start_time) > PUNCH_TIMEOUT )
         {
-            time_t punch_elapsed = now - scan->punch_start_time;
+            scan->punch_failed = 1;
+            scan->punch_reset_time = now;
+            traceEvent(TRACE_INFO, "punch timed out for %s",
+                       PEER_ID(mac_tmp, scan));
+        }
+        else if ( scan->punch_start_time != 0 && !scan->punch_failed &&
+                  (now - scan->punch_start_time) <= PUNCH_RETX_WINDOW &&
+                  (now - scan->last_punch_probe) >=
+                      ( ( scan->punch_retry_count == 0 ) ? 1 : PUNCH_ROUND_INTERVAL ) )
+        {
             /* First attempts retransmit a plain PROBE every 1s (reference
              * cadence); retries run a spray round every PUNCH_ROUND_INTERVAL. */
-            time_t retx_gap = ( scan->punch_retry_count == 0 ) ? 1 : PUNCH_ROUND_INTERVAL;
-
-            if ( punch_elapsed > PUNCH_TIMEOUT )
+            scan->last_punch_probe = now;
+            if ( scan->punch_retry_count == 0 )
+            {
+                if ( scan->sock.family == AF_INET && eee->udp_sock != -1 )
+                    send_probe(eee, &scan->sock, scan->mac_addr, 0);
+                if ( scan->sock6.family == AF_INET6 && !is_empty_ip_address(&scan->sock6) &&
+                     eee->own_ipv6.family == AF_INET6 )
+                    send_probe(eee, &scan->sock6, scan->mac_addr, 0);
+            }
+            else
+            {
+                scan->punch_round++;
+                traceEvent(TRACE_DEBUG, "spray round %u for %s",
+                           (unsigned)scan->punch_round + 1, PEER_ID(mac_tmp, scan));
+                punch_round(eee, scan);
+                eee->punch_round_reg = 1;
+                send_register_super(eee, &eee->supernode, 1, 0, NULL);
+                send_query_peer(eee, scan->mac_addr);
+            }
+        }
+        else if ( scan->register_retry_count > 0 && !scan->punch_failed )
+        {
+            /* PROBE_ACK-armed REGISTER retransmits, 1s apart (reference cadence). */
+            if ( scan->register_retry_count < 3 &&
+                 (now - scan->last_register_sent) >= 1 )
+            {
+                n2n_sock_t *target_addr = (scan->sock.family == AF_INET) ? &scan->sock : &scan->sock6;
+                if (target_addr->family != 0) {
+                    send_register(eee, target_addr);
+                    send_register(eee, &(eee->supernode));
+                }
+                scan->register_retry_count++;
+                scan->last_register_sent = now;
+                traceEvent(TRACE_INFO, "REGISTER retry %u/3 for %s",
+                           scan->register_retry_count, PEER_ID(mac_tmp, scan));
+            }
+            else if ( scan->register_retry_count >= 3 &&
+                      (now - scan->last_register_sent) >= 1 )
             {
                 scan->punch_failed = 1;
                 scan->punch_reset_time = now;
-                traceEvent(TRACE_INFO, "punch timed out for %s",
+                scan->register_retry_count = 0;
+                traceEvent(TRACE_NORMAL, "REGISTER retries exhausted for %s, relay only",
                            PEER_ID(mac_tmp, scan));
-            }
-            else if ( punch_elapsed <= PUNCH_RETX_WINDOW &&
-                      (now - scan->last_punch_probe) >= retx_gap )
-            {
-                scan->last_punch_probe = now;
-                if ( scan->punch_retry_count == 0 )
-                {
-                    if ( scan->sock.family == AF_INET && eee->udp_sock != -1 )
-                        send_probe(eee, &scan->sock, scan->mac_addr, 0);
-                    if ( scan->sock6.family == AF_INET6 && !is_empty_ip_address(&scan->sock6) &&
-                         eee->own_ipv6.family == AF_INET6 )
-                        send_probe(eee, &scan->sock6, scan->mac_addr, 0);
-                }
-                else
-                {
-                    scan->punch_round++;
-                    traceEvent(TRACE_DEBUG, "spray round %u for %s",
-                               (unsigned)scan->punch_round + 1, PEER_ID(mac_tmp, scan));
-                    punch_round(eee, scan);
-                    eee->punch_round_reg = 1;
-                    send_register_super(eee, &eee->supernode, 1, 0, NULL);
-                    send_query_peer(eee, scan->mac_addr);
-                }
             }
         }
         else if ( scan->punch_start_time == 0 && !scan->punch_failed &&
@@ -1985,6 +2008,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
+                scan->register_retry_count = 0;
                 traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/%u)",
                            PEER_ID(mac_tmp, scan),
                            scan->punch_retry_count,
@@ -2143,6 +2167,7 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                     scan->punch_failed       = 0;
                     scan->punch_retry_count  = 0;
                     scan->punch_reset_time   = 0;
+                    scan->register_retry_count = 0;
                     scan->lan_punch_start    = 0;
                     scan->lan_punch_done     = 0;
                     scan->keepalive_fails    = 0;
@@ -2374,6 +2399,7 @@ void try_send_register( n2n_edge_t * eee,
             scan->punch_reset_time = 0;
             scan->lan_punch_start = 0;
             scan->lan_punch_done = 0;
+            scan->register_retry_count = 0;
             send_register(eee, peer);
             send_register(eee, &(eee->supernode));
             start_punch(eee, scan);
@@ -2447,6 +2473,7 @@ void try_send_register_lan( n2n_edge_t * eee,
         scan->sockets[1]  = *local_sock;
         scan->lan_punch_start = n2n_now();
         scan->lan_punch_done  = 0;
+        scan->register_retry_count = 0;
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
         
@@ -5035,6 +5062,7 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_retry_count = 0;
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
+    pending->register_retry_count = 0;
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
@@ -5574,7 +5602,9 @@ process_n2n_packet:
                 if (target_addr->family != 0) {
                     send_register(eee, target_addr);
                     send_register(eee, &(eee->supernode));
-                    traceEvent(TRACE_INFO, "PROBE_ACK: REGISTER sent to %s",
+                    scan->register_retry_count = 1;
+                    scan->last_register_sent = now;
+                    traceEvent(TRACE_INFO, "PROBE_ACK: REGISTER sent to %s (attempt 1/3)",
                                macaddr_str(mac_buf1, ack.dstMac));
                 }
             }

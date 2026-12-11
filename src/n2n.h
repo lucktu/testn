@@ -277,6 +277,8 @@ struct peer_info {
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
+    uint8_t             register_retry_count; /* edge: PROBE_ACK-armed REGISTER retransmits (1s x 3) */
+    time_t              last_register_sent;   /* edge: last REGISTER retransmit time */
     uint8_t             punch_round;       /* edge: spray-round counter within a retry attempt */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
