@@ -5464,16 +5464,20 @@ static int resolve_brother_addr(const char *text, n2n_sock_t *out)
 }
 
 /* resolve_my_brother_addr: resolve our [-b] little-brother (sn2) address
- * with a 300-second cache so the brother_reg handler can compare a sender's
- * IP against the resolved sn2 address without calling getaddrinfo() every
- * heartbeat. Returns 0 on success, -1 if -b is unconfigured or resolution
- * failed. */
+ * ONCE and cache it for the SN's lifetime. A successful resolution is never
+ * re-resolved: getaddrinfo() blocks the single-threaded SN loop, and even a
+ * "slow but successful" lookup (evening congestion, resolver timeouts)
+ * stalls every edge's signaling for seconds — each stall measurably costs
+ * direct connects across the whole community. DNS changes to the brother
+ * therefore require an SN restart; that is acceptable for a stable -b
+ * target. A FAILED resolution is retried at most every 300 seconds.
+ * Returns 0 on success, -1 if -b is unconfigured or resolution failed. */
 static int resolve_my_brother_addr( n2n_sn_t *sss, n2n_sock_t *out, time_t now )
 {
     if ( sss->backup_addr_text[0] == '\0' )
         return -1;
 
-    if ( !sss->backup_resolved_valid || (now - sss->backup_resolved_time > 300) )
+    if ( !sss->backup_resolved_valid )
     {
         memset( &sss->backup_resolved, 0, sizeof(sss->backup_resolved) );
         if ( resolve_brother_addr( sss->backup_addr_text, &sss->backup_resolved ) == 0 )
@@ -5484,8 +5488,8 @@ static int resolve_my_brother_addr( n2n_sn_t *sss, n2n_sock_t *out, time_t now )
         else
         {
             sss->backup_resolved_valid = 0;
-            /* Negative cache too: a failing/slow DNS must not turn every
-             * packet-path check into a blocking getaddrinfo() retry loop. */
+            /* Negative cache: a failing/slow DNS must not turn every
+             * heartbeat into a blocking getaddrinfo() retry. */
             sss->backup_resolved_time  = now;
         }
     }
