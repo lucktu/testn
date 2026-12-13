@@ -660,9 +660,6 @@ struct n2n_edge
     size_t              p2p_tx_bytes;
     size_t              p2p_rx_bytes;
 
-    /* Keepalive data-flow detection: snapshot of p2p_rx_bytes at last check. */
-    size_t              last_p2p_rx;
-
     volatile int        keep_running;
 
     /* Bypass module */

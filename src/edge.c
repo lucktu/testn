@@ -2025,7 +2025,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 #define KEEPALIVE_RETRY_INTERVAL  4   /* seconds between retries */
 #define KEEPALIVE_MAX_FAILS       3   /* fall back to relay after this many consecutive failures */
 #define KEEPALIVE_TOTAL_TIMEOUT   (KEEPALIVE_IDLE_SECONDS + KEEPALIVE_RETRY_INTERVAL * KEEPALIVE_MAX_FAILS)  /* 32s */
-#define FAST_P2P_FAIL_SECONDS    6    /* sec: if p2p peer not heard from, force relay immediately */
+#define FAST_P2P_FAIL_SECONDS   20    /* sec: P2P silent this long -> force relay (budget: 12s idle probe + retry window) */
 #define P2P_EST_GRACE           1    /* sec: after P2P established, keep relay for this long */
 
 static void update_peer_address(n2n_edge_t * eee,
@@ -2050,22 +2050,14 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
         time_t idle = now - scan->last_seen;
 
         /* Only run keepalive for peers that have established P2P.
-         * For such peers: skip keepalive if edge-level data is flowing (n2n + bypass).
-         * Since bypass only operates after P2P is established, total byte
-         * throughput reliably indicates whether the connection is alive. */
+         * The idle clock for such peers is direct_seen (see below), so
+         * relay traffic cannot suppress direct-path probes. */
         if (scan->direct_seen > 0) {
-            /* Data flow guard: only RX from P2P (p2p_rx_bytes) counts as
-             * the peer being alive. Relay traffic (super_rx_bytes) does
-             * NOT count — we could be getting relayed packets while P2P
-             * is dead (e.g. WiFi switch), and we don't want to suppress
-             * keepalive probes. */
-            size_t cur_p2p_rx = eee->p2p_rx_bytes;
-            if (cur_p2p_rx > eee->last_p2p_rx) {
-                eee->last_p2p_rx = cur_p2p_rx;
-                scan->last_seen = now;
-                scan = next;
-                continue;
-            }
+            /* Direct-path idle clock. last_seen is refreshed by relayed
+             * packets too, so using it here suppresses the probes that
+             * re-verify a silently failed direct path: the pair would be
+             * stuck on relay forever while relay traffic keeps flowing. */
+            idle = now - scan->direct_seen;
         } else {
             /* Relay peer: idle > 60s -> re-query the SN; gaming mode sends GARP every 10s to keep NAT fresh. */
              if (eee->enable_gaming_mode && idle >= 10 &&
@@ -2144,8 +2136,8 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                            macaddr_str(mac_tmp, scan->mac_addr), (long)idle);
             }
         } else {
-            /* Probe already sent: check if reply came back */
-            if ( scan->last_seen >= scan->last_probe_sent ) {
+            /* Probe already sent: check if reply came back (direct packets only) */
+            if ( scan->direct_seen >= scan->last_probe_sent ) {
                 /* Got a reply: reset */
                 scan->last_probe_sent = 0;
                 scan->keepalive_fails = 0;
