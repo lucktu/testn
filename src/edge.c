@@ -1421,13 +1421,13 @@ static void send_register_super( n2n_edge_t * eee,
         case N2N_NAT_SYMMETRIC:     reg.aflags |= N2N_AFLAGS_NAT_SYMMETRIC; break;
         }
 
-        /* Hard-NAT punch-round re-registration (consumed on use): the sn hands
-         * off only when both edges set this bit, so plain registrations stay quiet. */
-        if ( eee->punch_round_reg )
-        {
+        /* Hard-NAT punch-round re-registration: the sn hands off only when both
+         * edges set this bit. Only a fresh hint (set right before this send) is
+         * marked, so a stale round never leaks into an unrelated registration. */
+        if ( eee->punch_hint_time != 0 && (time(NULL) - eee->punch_hint_time) <= 2 )
             reg.aflags |= N2N_AFLAGS_PUNCH_ROUND;
-            eee->punch_round_reg = 0;
-        }
+        eee->punch_hint_time = 0;
+        memset( eee->punch_hint_mac, 0, N2N_MAC_SIZE );
 
         /* One-shot manual NAT re-probe (mgmt "n"). */
         if ( eee->nat_reprobe )
@@ -1670,6 +1670,15 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     }
 }
 
+/** Arm the one-shot punch-round hint for \p mac: the next REGISTER_SUPER carries
+ *  N2N_AFLAGS_PUNCH_ROUND, and the QUERY sent just before it tells the sn which
+ *  pair the round is for. */
+static void request_punch_round( n2n_edge_t * eee, const n2n_mac_t mac )
+{
+    memcpy(eee->punch_hint_mac, mac, N2N_MAC_SIZE);
+    eee->punch_hint_time = time(NULL);
+}
+
 /** Start hole-punch for a peer: arm the 5 rounds x 2s punch loop. */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 {
@@ -1693,9 +1702,10 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     traceEvent(TRACE_INFO, "rounds started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
     punch_round(eee, peer); /* round-0: punch with the known address now */
-    eee->punch_round_reg = 1; /* round re-registration refreshes the handoff */
-    send_register_super(eee, &eee->supernode, 1, 0, NULL);
+    /* The QUERY doubles as the pair hint: the sn refreshes only this pair. */
     send_query_peer(eee, peer->mac_addr);
+    request_punch_round(eee, peer->mac_addr);
+    send_register_super(eee, &eee->supernode, 1, 0, NULL);
 }
 
 /** Drive the 5 rounds x 2s punch cadence; after a give-up retry every 40s. */
@@ -1754,9 +1764,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                     traceEvent(TRACE_DEBUG, "round %u for %s",
                                (unsigned)scan->punch_round + 1, PEER_ID(mac_tmp, scan));
                     punch_round(eee, scan);
-                    eee->punch_round_reg = 1;
-                    send_register_super(eee, &eee->supernode, 1, 0, NULL);
                     send_query_peer(eee, scan->mac_addr);
+                    request_punch_round(eee, scan->mac_addr);
+                    send_register_super(eee, &eee->supernode, 1, 0, NULL);
                 }
             }
         }
@@ -5169,6 +5179,8 @@ process_n2n_packet:
             n2n_PROBE_ACK_t ack;
             decode_PROBE_ACK(&ack, &cmn, udp_buf, &rem, &idx);
 
+            /* Field semantics are inverted here: srcMac holds the ACK recipient
+             * (us), dstMac holds the responder, i.e. the peer. */
             traceEvent(TRACE_INFO, "Rx PROBE_ACK from %s: my observed addr = %s",
                        macaddr_str(mac_buf1, ack.dstMac), sock_to_cstr(sockbuf1, &ack.observed_addr));
 
