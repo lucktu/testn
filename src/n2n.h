@@ -288,8 +288,6 @@ struct peer_info {
     time_t              last_fwd_time;     /* sn: time of that last relayed unicast (0=never) */
     uint8_t             relay_willing;     /* sn: edge's relay stance: 0=refuse,1=default,2=willing,3=force */
     time_t              relay_adv_live;    /* sn: last time this peer was advertised AS the community relay (0=never) */
-    n2n_mac_t           punch_target;      /* sn: peer of this edge's last QUERY; a PUNCH_ROUND registration refreshes only that pair (0=unspecified) */
-    time_t              punch_target_time; /* sn: when punch_target was recorded; stale hints fall back to all pairs */
     /* Compact packet protocol support (version 0xE5 header) */
     uint8_t             compact_capable;   /* 1=understands compact format, 0=legacy/unknown */
     uint16_t            transform_id;      /* transform ID learned from PACKET headers (for SN legacy conversion) */
@@ -590,8 +588,7 @@ struct n2n_edge
     uint8_t             nat_sym_tries;  /* attempts spent on the one-shot symmetric check */
     uint8_t             nat_final;      /* 1: verdict frozen, twin check spent (cleared on restart / mapping change) */
     uint8_t             nat_reprobe;    /* one-shot: next sn1 registration re-triggers the brother's N2NF probe */
-    n2n_mac_t           punch_hint_mac; /* peer this punch round is for; the sn uses it to refresh only that pair */
-    time_t              punch_hint_time; /* when punch_hint_mac was set; 0 = no round hint pending */
+    uint8_t             punch_round_reg; /* one-shot: next registration carries the punch-round flag */
     time_t              nat_revert_at;  /* mgmt "n" fixed-port: rebind the local port at this time (0 = none) */
     time_t              nat_refresh_start; /* mgmt "n" refresh start; hard cap forces freeze/restore even if sn2 never answers */
     uint8_t             nat_rebuild_tries; /* rebuilds already run; capped so a sick environment eventually freezes */

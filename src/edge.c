@@ -67,6 +67,7 @@
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
 #define PUNCH_ROUNDS                    5    /* punch rounds before giving up */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: time between punch rounds */
+#define PUNCH_RETRY_MAX                 8    /* re-punch attempts after a failed round set */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
@@ -1421,13 +1422,13 @@ static void send_register_super( n2n_edge_t * eee,
         case N2N_NAT_SYMMETRIC:     reg.aflags |= N2N_AFLAGS_NAT_SYMMETRIC; break;
         }
 
-        /* Hard-NAT punch-round re-registration: the sn hands off only when both
-         * edges set this bit. Only a fresh hint (set right before this send) is
-         * marked, so a stale round never leaks into an unrelated registration. */
-        if ( eee->punch_hint_time != 0 && (time(NULL) - eee->punch_hint_time) <= 2 )
+        /* Hard-NAT punch-round re-registration (consumed on use): the sn hands
+         * off only when both edges set this bit, so plain registrations stay quiet. */
+        if ( eee->punch_round_reg )
+        {
             reg.aflags |= N2N_AFLAGS_PUNCH_ROUND;
-        eee->punch_hint_time = 0;
-        memset( eee->punch_hint_mac, 0, N2N_MAC_SIZE );
+            eee->punch_round_reg = 0;
+        }
 
         /* One-shot manual NAT re-probe (mgmt "n"). */
         if ( eee->nat_reprobe )
@@ -1670,15 +1671,6 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     }
 }
 
-/** Arm the one-shot punch-round hint for \p mac: the next REGISTER_SUPER carries
- *  N2N_AFLAGS_PUNCH_ROUND, and the QUERY sent just before it tells the sn which
- *  pair the round is for. */
-static void request_punch_round( n2n_edge_t * eee, const n2n_mac_t mac )
-{
-    memcpy(eee->punch_hint_mac, mac, N2N_MAC_SIZE);
-    eee->punch_hint_time = time(NULL);
-}
-
 /** Start hole-punch for a peer: arm the 5 rounds x 2s punch loop. */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 {
@@ -1702,10 +1694,9 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     traceEvent(TRACE_INFO, "rounds started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
     punch_round(eee, peer); /* round-0: punch with the known address now */
-    /* The QUERY doubles as the pair hint: the sn refreshes only this pair. */
-    send_query_peer(eee, peer->mac_addr);
-    request_punch_round(eee, peer->mac_addr);
+    eee->punch_round_reg = 1; /* round re-registration refreshes the handoff */
     send_register_super(eee, &eee->supernode, 1, 0, NULL);
+    send_query_peer(eee, peer->mac_addr);
 }
 
 /** Drive the 5 rounds x 2s punch cadence; after a give-up retry every 40s. */
@@ -1764,9 +1755,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                     traceEvent(TRACE_DEBUG, "round %u for %s",
                                (unsigned)scan->punch_round + 1, PEER_ID(mac_tmp, scan));
                     punch_round(eee, scan);
-                    send_query_peer(eee, scan->mac_addr);
-                    request_punch_round(eee, scan->mac_addr);
+                    eee->punch_round_reg = 1;
                     send_register_super(eee, &eee->supernode, 1, 0, NULL);
+                    send_query_peer(eee, scan->mac_addr);
                 }
             }
         }
@@ -1785,15 +1776,20 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             continue;
         } else if ( scan->punch_failed )
         {
-            if ( scan->punch_retry_count >= 3 ) {
+            /* Backoff retries: three quick (40s), then slow (120s), up to
+             * PUNCH_RETRY_MAX. A per-destination NAT mapping can change over
+             * time, and a later round is often the one that gets through;
+             * giving up permanently is what kept good peers relay-only. */
+            time_t retry_gap = ( scan->punch_retry_count < 3 ) ? 40 : 120;
+            if ( scan->punch_retry_count >= PUNCH_RETRY_MAX ) {
                 prev = scan;
                 scan = scan->next;
                 continue;
             }
-            if ( (now - scan->punch_reset_time) > 40 )
+            if ( (now - scan->punch_reset_time) > retry_gap )
             {
                 scan->punch_retry_count++;
-                if ( scan->punch_retry_count >= 3 ) {
+                if ( scan->punch_retry_count >= PUNCH_RETRY_MAX ) {
                     traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
                                PEER_ID(mac_tmp, scan),
                                scan->punch_retry_count);
@@ -1805,9 +1801,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/%u)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_retry_count);
+                           scan->punch_retry_count, PUNCH_RETRY_MAX);
                 start_punch(eee, scan);
             }
         }
@@ -1821,6 +1817,31 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 #define KEEPALIVE_MAX_FAILS       3   /* fall back to relay after this many consecutive failures */
 #define KEEPALIVE_TOTAL_TIMEOUT   (KEEPALIVE_IDLE_SECONDS + KEEPALIVE_RETRY_INTERVAL * KEEPALIVE_MAX_FAILS)  /* 14s */
 #define P2P_EST_GRACE           1    /* sec: after P2P established, keep relay for this long */
+
+/** A peer that lost its direct path must go back to pending_peers: the punch
+ *  loop (check_punch_timeouts) only advances pending peers, so leaving it in
+ *  known_peers gave it one round that could never complete and the pair stayed
+ *  relay-only forever. Must be called with PEERS_LOCK held. */
+static void demote_peer_to_pending( n2n_edge_t * eee, struct peer_info * peer )
+{
+    struct peer_info **pp = &eee->known_peers;
+    while ( *pp ) {
+        if ( *pp == peer ) { *pp = peer->next; break; }
+        pp = &((*pp)->next);
+    }
+    peer->next = eee->pending_peers;
+    eee->pending_peers = peer;
+
+    peer->direct_seen       = 0;
+    peer->keepalive_fails   = 0;
+    peer->last_probe_sent   = 0;
+    peer->punch_failed      = 0;
+    peer->punch_start_time  = 0;
+    peer->punch_retry_count = 0;
+    peer->punch_reset_time  = 0;
+    peer->lan_punch_start   = 0;
+    peer->lan_punch_done    = 0;
+}
 
 static void update_peer_address(n2n_edge_t * eee,
                                 uint8_t from_supernode,
@@ -1943,23 +1964,15 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                            scan->keepalive_fails, KEEPALIVE_MAX_FAILS);
 
                 if ( scan->keepalive_fails >= KEEPALIVE_MAX_FAILS ) {
-                    traceEvent(TRACE_NORMAL, "Keepalive: peer %s unreachable, clearing P2P state for relay",
+                    traceEvent(TRACE_NORMAL, "Keepalive: peer %s unreachable, back to pending and re-punch",
                                PEER_ID(mac_tmp, scan));
-                    /* Stay in known_peers: relay keeps data flowing while QUERY_PEER re-punches. */
-                    scan->direct_seen        = 0;
-                    scan->punch_start_time   = 0;
-                    scan->punch_failed       = 0;
-                    scan->punch_retry_count  = 0;
-                    scan->punch_reset_time   = 0;
-                    scan->lan_punch_start    = 0;
-                    scan->lan_punch_done     = 0;
-                    scan->keepalive_fails    = 0;
-                    scan->last_probe_sent    = 0;
+                    /* Relay keeps data flowing while the punch loop re-establishes P2P. */
+                    demote_peer_to_pending(eee, scan);
                     send_query_peer(eee, scan->mac_addr);
                     start_punch(eee, scan);
                     /* Re-register now: otherwise relayed replies go to our old NAT address for up to 30s. */
                     eee->last_register_req = 0;
-                    /* Keep scan in known_peers — relay works immediately */
+                    /* Already moved to pending_peers — relay still works immediately */
                     scan = next;
                     continue;
                 }
@@ -4618,7 +4631,8 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
     if (same_lan) {
         n2n_sock_t lan = *lan_sock;
         n2n_sock_str_t lanbuf;
-        lan.port = pub_sock->port;
+        /* Keep the peer's LAN port: it is its real bind port. Overwriting it
+         * with the public port only worked for port-preserving NATs. */
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
                    sock_to_cstr(lanbuf, &lan));
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
@@ -4626,7 +4640,6 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
         if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
             n2n_sock_t lan = pending->sockets[1];
-            lan.port = pending->sockets[0].port;
             send_register(eee, &lan);
         }
     }
@@ -5179,8 +5192,6 @@ process_n2n_packet:
             n2n_PROBE_ACK_t ack;
             decode_PROBE_ACK(&ack, &cmn, udp_buf, &rem, &idx);
 
-            /* Field semantics are inverted here: srcMac holds the ACK recipient
-             * (us), dstMac holds the responder, i.e. the peer. */
             traceEvent(TRACE_INFO, "Rx PROBE_ACK from %s: my observed addr = %s",
                        macaddr_str(mac_buf1, ack.dstMac), sock_to_cstr(sockbuf1, &ack.observed_addr));
 

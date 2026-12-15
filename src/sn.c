@@ -3207,7 +3207,7 @@ static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
  * are ignored, else the sn would push PUNCHes forever after punching stops. */
 static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
                                  const n2n_community_t community, time_t now,
-                                 int punch_round, const n2n_mac_t punch_target )
+                                 int punch_round )
 {
     struct sn_punch_pair *p = sss->punch_pairs;
     macstr_t mac_buf_a, mac_buf_b;
@@ -3227,19 +3227,6 @@ static void sn_pair_on_register( n2n_sn_t * sss, const n2n_mac_t mac,
         }
         if ( !punch_round )
             return;
-        /* Per-pair targeting: when the edge told us which peer this round is for
-         * (its last QUERY), refresh only that pair. All-zero = old edge, keep
-         * the previous "refresh every pair of this edge" behaviour. */
-        if ( punch_target[0] || punch_target[1] || punch_target[2] ||
-             punch_target[3] || punch_target[4] || punch_target[5] )
-        {
-            const uint8_t *other = is_a ? p->edge_b : p->edge_a;
-            if ( memcmp(other, punch_target, N2N_MAC_SIZE) != 0 )
-            {
-                p = p->next;
-                continue;
-            }
-        }
         if ( is_a )
             p->a_reg = now;
         else
@@ -3921,13 +3908,6 @@ static int process_udp( n2n_sn_t * sss,
              * A stale pair (punches stopped) gets its reply back, waking a
              * fresh round. */
             struct peer_info *requester = find_peer_by_mac( sss->edges, query.srcMac );
-            if ( requester )
-            {
-                /* Pair hint: the PUNCH_ROUND registration that follows this QUERY
-                 * refreshes only this pair, instead of every pair of the edge. */
-                memcpy( requester->punch_target, query.targetMac, N2N_MAC_SIZE );
-                requester->punch_target_time = now;
-            }
             int pair_new = sn_pair_touch( sss, cmn.community,
                                           query.srcMac, query.targetMac, now );
             if ( pair_new )
@@ -4464,22 +4444,8 @@ static int process_udp( n2n_sn_t * sss,
 
         /* Refresh the punch-pair reg time; both sides re-registered => exchange PUNCH (see sn_pair_on_register). */
         if ( !query_only )
-        {
-            n2n_mac_t punch_target;
-            memset( punch_target, 0, N2N_MAC_SIZE );
-            if ( reg.aflags & N2N_AFLAGS_PUNCH_ROUND )
-            {
-                /* Use the pair hinted by this edge's last QUERY (5s window); a lost
-                 * hint (old edge / no query) leaves it zero = refresh all pairs. */
-                struct peer_info *reg_edge = find_peer_by_mac( sss->edges, reg.edgeMac );
-                if ( reg_edge && reg_edge->punch_target_time != 0 &&
-                     (now - reg_edge->punch_target_time) <= 5 )
-                    memcpy( punch_target, reg_edge->punch_target, N2N_MAC_SIZE );
-            }
             sn_pair_on_register( sss, reg.edgeMac, cmn.community, now,
-                                 (reg.aflags & N2N_AFLAGS_PUNCH_ROUND) != 0,
-                                 punch_target );
-        }
+                                 (reg.aflags & N2N_AFLAGS_PUNCH_ROUND) != 0 );
 
         /* NAT type/address changed with a stable registration: push the fresh
          * PEER_INFO to the community, else peers keep pointing at the abandoned endpoint. */
