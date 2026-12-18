@@ -274,6 +274,9 @@ struct peer_info {
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    time_t              last_punch_probe;  /* time the last punch PROBE went out (1s resend) */
+    uint8_t             register_retry_count; /* punch-window REGISTER retransmits sent so far */
+    time_t              last_register_sent;   /* time the last punch REGISTER went out */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     uint8_t             last_p2p_log_mac[N2N_MAC_SIZE]; /* per-peer P2P log dedup key */

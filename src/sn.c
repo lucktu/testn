@@ -1763,14 +1763,11 @@ static int update_edge( n2n_sn_t * sss,
                 if (sender_sock->family == AF_INET6) {
                     int had_sock6 = (scan->sock6.family == AF_INET6);
                     memcpy(&scan->sock6, sender_sock, sizeof(n2n_sock_t));
-                    /* sockets[] has two slots: [0]=primary public, [1]=LAN. Never
-                     * append the third address (that overflowed into nat_type). */
                     scan->num_sockets = 0;
-                    if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-                        scan->sockets[scan->num_sockets++] = scan->sock6;
-                    } else if (scan->sock.family == AF_INET) {
+                    if (scan->sock.family == AF_INET) {
                         scan->sockets[scan->num_sockets++] = scan->sock;
-                    } else if (scan->sock6.family == AF_INET6) {
+                    }
+                    if (scan->sock6.family == AF_INET6) {
                         scan->sockets[scan->num_sockets++] = scan->sock6;
                     }
                     if (local_sock_ena && local_sock) {
@@ -1782,11 +1779,10 @@ static int update_edge( n2n_sn_t * sss,
                 /* IPv4 alt: primary was IPv6 */
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
                 scan->num_sockets = 0;
-                if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-                    scan->sockets[scan->num_sockets++] = scan->sock6;
-                } else if (scan->sock.family == AF_INET) {
+                if (scan->sock.family == AF_INET) {
                     scan->sockets[scan->num_sockets++] = scan->sock;
-                } else if (scan->sock6.family == AF_INET6) {
+                }
+                if (scan->sock6.family == AF_INET6) {
                     scan->sockets[scan->num_sockets++] = scan->sock6;
                 }
                 if (local_sock_ena && local_sock) {
@@ -3820,15 +3816,13 @@ static int process_udp( n2n_sn_t * sss,
                     macaddr_str( mac_buf2, reg.dstMac ),
                     ((cmn.flags & N2N_FLAGS_FROM_SUPERNODE)?"from sn":"local") );
 
-        if ( 0 == (cmn.flags & N2N_FLAGS_FROM_SUPERNODE) )
+        if ( 0 != (cmn.flags & N2N_FLAGS_FROM_SUPERNODE) )
         {
             memcpy( &cmn2, &cmn, sizeof( n2n_common_t ) );
 
             /* We are going to add socket even if it was not there before */
             cmn2.flags |= N2N_FLAGS_SOCKET | N2N_FLAGS_FROM_SUPERNODE;
 
-            /* Carry the registrant's real public endpoint (as we observed it) so
-             * the target can answer/punch the true address instead of this sn. */
             sock_from_sender( &(reg.sock), sender_sock );
 
             rec_buf = encbuf;
