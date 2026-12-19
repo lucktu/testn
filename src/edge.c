@@ -1656,17 +1656,14 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
         send_probe(eee, &peer->sock, peer->mac_addr);
 }
 
-/** Start hole-punch for a peer (r278 model): one PROBE now, resent every second
+/** Open the punch window for a peer (r278 model): one PROBE now, resent every second
  *  for 5s; the window closes after 7s. REGISTER retransmits are driven by
  *  check_punch_timeouts from register_retry_count. */
-static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
+static void start_punch_now( n2n_edge_t * eee, struct peer_info * peer )
 {
     MACSTR_TMP(mac_tmp);
 
     if (eee->use_ws) return;  /* WS mode: no P2P hole-punching */
-
-    if ( peer->punch_failed ) return;           /* already gave up */
-    if ( peer->punch_start_time != 0 ) return;  /* already in progress */
 
     int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
                     ( peer->sock6.family == AF_INET6 &&
@@ -1674,22 +1671,44 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
                       eee->own_ipv6.family == AF_INET6 );
     if ( !can_punch ) return;   /* no usable route to punch */
 
+    peer->punch_wait_until = 0;
     peer->punch_start_time = n2n_now();
     peer->last_punch_probe = peer->punch_start_time;
-
-    /* Every punch starts from a fresh download: ask the SN for this peer's current
-     * endpoint first (skipped right after a handoff, which is already fresh).
-     * The handoff that comes back re-arms the window with the authoritative
-     * address; the burst below covers the case the reply is late. */
-    if ( ( n2n_now() - peer->last_query_sent ) >= 1 )
-    {
-        send_query_peer(eee, peer->mac_addr);
-        peer->last_query_sent = n2n_now();
-    }
 
     traceEvent(TRACE_INFO, "hole-punch started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
     punch_round(eee, peer); /* one PROBE burst now; resent every second for 5s */
+}
+
+/** Start a punch batch: publish our own endpoint to the SN first, wait one second so
+ *  the SN has it, then (in check_punch_timeouts) query the peer's endpoint and punch. */
+static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
+{
+    MACSTR_TMP(mac_tmp);
+
+    if (eee->use_ws) return;  /* WS mode: no P2P hole-punching */
+
+    if ( peer->punch_failed ) return;            /* already gave up */
+    if ( peer->punch_start_time != 0 ) return;   /* already in progress */
+    if ( peer->punch_wait_until != 0 ) return;   /* batch already scheduled */
+
+    int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
+                    ( peer->sock6.family == AF_INET6 &&
+                      !is_empty_ip_address(&peer->sock6) &&
+                      eee->own_ipv6.family == AF_INET6 );
+    if ( !can_punch ) return;   /* no usable route to punch */
+
+    /* The registration is per edge, not per peer: one datagram refreshes our
+     * endpoint for every pair, so limit it to once a second. */
+    if ( ( n2n_now() - eee->last_register_req ) >= 1 )
+    {
+        send_register_super( eee, &(eee->supernode), 1, 0, NULL );   /* 1) our own latest endpoint, registered first */
+        eee->last_register_req = n2n_now();
+    }
+    peer->punch_wait_until = n2n_now() + 1;   /* 2) give the SN a second to store it */
+
+    traceEvent(TRACE_INFO, "hole-punch: own endpoint registered, querying %s in 1s",
+               macaddr_str(mac_tmp, peer->mac_addr));
 }
 
 /** r278 punch window: PROBE resent every second for 5s, window closes at 7s;
@@ -1700,6 +1719,16 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
     struct peer_info * prev = NULL;
     MACSTR_TMP(mac_tmp);
     while ( scan ) {
+        /* Batch step 2: one second after our own registration went out, pull the
+         * peer's record from the SN and open the window with it. */
+        if ( scan->punch_wait_until && now >= scan->punch_wait_until )
+        {
+            scan->punch_wait_until = 0;
+            send_query_peer(eee, scan->mac_addr);
+            scan->last_query_sent = n2n_now();
+            start_punch_now(eee, scan);
+        }
+
         /* LAN punch phase: retransmit REGISTER to LAN address */
         if ( scan->num_sockets == 2 && !scan->lan_punch_done &&
              scan->lan_punch_start != 0 )
@@ -5479,9 +5508,16 @@ process_n2n_packet:
                         pending->last_register_sent = n2n_now();
                     }
                 }
+                /* Both sides publish their own endpoint before punching, so the
+                 * SN holds a fresh address for each of them (1s global limit). */
+                if ( ( n2n_now() - eee->last_register_req ) >= 1 )
+                {
+                    send_register_super( eee, &(eee->supernode), 1, 0, NULL );
+                    eee->last_register_req = n2n_now();
+                }
                 /* The handoff IS the fresh download: no query on its heels. */
                 pending->last_query_sent = n2n_now();
-                start_punch( eee, pending );
+                start_punch_now( eee, pending );
             }
 
             PEERS_UNLOCK(eee);
