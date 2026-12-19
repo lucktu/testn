@@ -3919,8 +3919,10 @@ static int process_udp( n2n_sn_t * sss,
             }
             struct sn_punch_pair *qpair = sn_pair_find( sss, cmn.community,
                                                         query.srcMac, query.targetMac );
-            int reply = pair_new || !qpair ||
-                        ( now - qpair->last_exchanged ) >= PUNCH_QUERY_REFRESH_SECS;
+            /* Every punch starts with a fresh download, so every QUERY gets both
+             * handoffs (1s rate limit): A learns B's current endpoint and B is
+             * woken with A's, which is what makes the punch bidirectional. */
+            int reply = pair_new || !qpair || ( now - qpair->last_wake ) >= 1;
             if ( reply )
             {
             memset( &cmn2, 0, sizeof(cmn2) );
@@ -4028,6 +4030,9 @@ static int process_udp( n2n_sn_t * sss,
                                macaddr_str(mac_buf, query.targetMac));
                 }
             }
+
+            if ( qpair && reply )
+                qpair->last_wake = now;
         }
     }
     else if ( msg_type == MSG_TYPE_REGISTER_SUPER )

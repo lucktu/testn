@@ -1676,6 +1676,17 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 
     peer->punch_start_time = n2n_now();
     peer->last_punch_probe = peer->punch_start_time;
+
+    /* Every punch starts from a fresh download: ask the SN for this peer's current
+     * endpoint first (skipped right after a handoff, which is already fresh).
+     * The handoff that comes back re-arms the window with the authoritative
+     * address; the burst below covers the case the reply is late. */
+    if ( ( n2n_now() - peer->last_query_sent ) >= 1 )
+    {
+        send_query_peer(eee, peer->mac_addr);
+        peer->last_query_sent = n2n_now();
+    }
+
     traceEvent(TRACE_INFO, "hole-punch started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
     punch_round(eee, peer); /* one PROBE burst now; resent every second for 5s */
@@ -5468,6 +5479,8 @@ process_n2n_packet:
                         pending->last_register_sent = n2n_now();
                     }
                 }
+                /* The handoff IS the fresh download: no query on its heels. */
+                pending->last_query_sent = n2n_now();
                 start_punch( eee, pending );
             }
 
