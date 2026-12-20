@@ -71,6 +71,7 @@
 #define PUNCH_PROBE_RESEND_SECS         5    /* sec: resend the PROBE every second for this long */
 #define PUNCH_PROBE_INTERVAL            1    /* sec: PROBE / REGISTER resend interval */
 #define PUNCH_REGISTER_MAX              3    /* REGISTER retransmits inside one window */
+#define PUNCH_MAX_RETRIES               5    /* punch batches before relay-only give-up */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
 
 /** maximum length of command line arguments */
@@ -1680,8 +1681,8 @@ static void start_punch_now( n2n_edge_t * eee, struct peer_info * peer )
     punch_round(eee, peer); /* one PROBE burst now; resent every second for 5s */
 }
 
-/** Start a punch batch: publish our own endpoint to the SN first, wait one second so
- *  the SN has it, then (in check_punch_timeouts) query the peer's endpoint and punch. */
+/** Start a punch batch: publish our own endpoint to the SN, then immediately query the
+ *  peer's endpoint and fire the first PROBE (r278 model, no artificial delay). */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 {
     MACSTR_TMP(mac_tmp);
@@ -1690,7 +1691,6 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 
     if ( peer->punch_failed ) return;            /* already gave up */
     if ( peer->punch_start_time != 0 ) return;   /* already in progress */
-    if ( peer->punch_wait_until != 0 ) return;   /* batch already scheduled */
 
     int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
                     ( peer->sock6.family == AF_INET6 &&
@@ -1702,33 +1702,28 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
      * endpoint for every pair, so limit it to once a second. */
     if ( ( n2n_now() - eee->last_register_req ) >= 1 )
     {
-        send_register_super( eee, &(eee->supernode), 1, 0, NULL );   /* 1) our own latest endpoint, registered first */
+        send_register_super( eee, &(eee->supernode), 1, 0, NULL );   /* our own latest endpoint, registered first */
         eee->last_register_req = n2n_now();
     }
-    peer->punch_wait_until = n2n_now() + 1;   /* 2) give the SN a second to store it */
 
-    traceEvent(TRACE_INFO, "hole-punch: own endpoint registered, querying %s in 1s",
+    /* No wait: the QUERY and the first PROBE go out in parallel, exactly like r278. */
+    send_query_peer( eee, peer->mac_addr );
+    peer->last_query_sent = n2n_now();
+
+    traceEvent(TRACE_INFO, "hole-punch: own endpoint registered, querying %s and punching now",
                macaddr_str(mac_tmp, peer->mac_addr));
+
+    start_punch_now( eee, peer );
 }
 
 /** r278 punch window: PROBE resent every second for 5s, window closes at 7s;
- *  after a give-up retry every 40s (max 3). */
+ *  after a give-up retry every 40s (max PUNCH_MAX_RETRIES). */
 static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 {
     struct peer_info * scan = eee->pending_peers;
     struct peer_info * prev = NULL;
     MACSTR_TMP(mac_tmp);
     while ( scan ) {
-        /* Batch step 2: one second after our own registration went out, pull the
-         * peer's record from the SN and open the window with it. */
-        if ( scan->punch_wait_until && now >= scan->punch_wait_until )
-        {
-            scan->punch_wait_until = 0;
-            send_query_peer(eee, scan->mac_addr);
-            scan->last_query_sent = n2n_now();
-            start_punch_now(eee, scan);
-        }
-
         /* LAN punch phase: retransmit REGISTER to LAN address */
         if ( scan->num_sockets == 2 && !scan->lan_punch_done &&
              scan->lan_punch_start != 0 )
@@ -1805,7 +1800,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             continue;
         } else if ( scan->punch_failed )
         {
-            if ( scan->punch_retry_count >= 3 ) {
+            if ( scan->punch_retry_count >= PUNCH_MAX_RETRIES ) {
                 prev = scan;
                 scan = scan->next;
                 continue;
@@ -1813,7 +1808,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             if ( (now - scan->punch_reset_time) > 40 )
             {
                 scan->punch_retry_count++;
-                if ( scan->punch_retry_count >= 3 ) {
+                if ( scan->punch_retry_count >= PUNCH_MAX_RETRIES ) {
                     traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
                                PEER_ID(mac_tmp, scan),
                                scan->punch_retry_count);
@@ -1828,9 +1823,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->register_retry_count = 0;
                 scan->last_register_sent = 0;
                 scan->last_punch_probe = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/%u)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_retry_count);
+                           scan->punch_retry_count, PUNCH_MAX_RETRIES);
                 start_punch(eee, scan);
             }
         }
