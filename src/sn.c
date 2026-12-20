@@ -1108,6 +1108,13 @@ static int is_private_ipv4(const uint8_t addr[IPV4_SIZE])
     return 0;
 }
 
+/* A LAN socket is a usable punch target only if it is a private IPv4 endpoint:
+ * a public or IPv6 address in that slot sends peers punching into the void. */
+static int is_usable_lan_sock( const n2n_sock_t * s )
+{
+    return ( s && s->family == AF_INET && s->port != 0 && is_private_ipv4(s->addr.v4) );
+}
+
 /* Find a live promoted entry (mac + community, not expired).
  * Expired slots are lazily cleared on the way. */
 static struct promoted_peer * find_promoted( n2n_sn_t *sss,
@@ -1763,14 +1770,15 @@ static int update_edge( n2n_sn_t * sss,
                 if (sender_sock->family == AF_INET6) {
                     int had_sock6 = (scan->sock6.family == AF_INET6);
                     memcpy(&scan->sock6, sender_sock, sizeof(n2n_sock_t));
+                    /* sockets[0] must stay the public address and sockets[1] the LAN
+                     * socket: peers read sockets[1] as their LAN punch target. */
                     scan->num_sockets = 0;
                     if (scan->sock.family == AF_INET) {
                         scan->sockets[scan->num_sockets++] = scan->sock;
-                    }
-                    if (scan->sock6.family == AF_INET6) {
+                    } else if (scan->sock6.family == AF_INET6) {
                         scan->sockets[scan->num_sockets++] = scan->sock6;
                     }
-                    if (local_sock_ena && local_sock) {
+                    if (local_sock_ena && is_usable_lan_sock(local_sock)) {
                         scan->sockets[scan->num_sockets++] = *local_sock;
                     }
                     scan->last_seen = now;
@@ -1778,14 +1786,15 @@ static int update_edge( n2n_sn_t * sss,
                 }
                 /* IPv4 alt: primary was IPv6 */
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
+                /* sockets[0] must stay the public address and sockets[1] the LAN
+                 * socket: peers read sockets[1] as their LAN punch target. */
                 scan->num_sockets = 0;
                 if (scan->sock.family == AF_INET) {
                     scan->sockets[scan->num_sockets++] = scan->sock;
-                }
-                if (scan->sock6.family == AF_INET6) {
+                } else if (scan->sock6.family == AF_INET6) {
                     scan->sockets[scan->num_sockets++] = scan->sock6;
                 }
-                if (local_sock_ena && local_sock) {
+                if (local_sock_ena && is_usable_lan_sock(local_sock)) {
                     scan->sockets[scan->num_sockets++] = *local_sock;
                 }
                 scan->last_seen = now;

@@ -4617,6 +4617,21 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
            (struct sockaddr*) &sender_sock, i);
 }
 
+/* LAN punch targets must be a private IPv4 endpoint: never a public address and
+ * never an IPv6 one (a mislabelled LAN slot breaks same-modem punching). */
+static int is_private_lan_sock( const n2n_sock_t * s )
+{
+    const uint8_t * a;
+
+    if ( !s || s->family != AF_INET )
+        return 0;
+
+    a = s->addr.v4;
+    return ( a[0] == 10 ||
+             (a[0] == 172 && a[1] >= 16 && a[1] <= 31) ||
+             (a[0] == 192 && a[1] == 168) );
+}
+
 /** Attempt LAN / IPv4 direct registration for a peer described by a PEER_INFO:
  *  the shared LAN/IPv4 flow, with \p ipv6_candidate tried in parallel when a
  *  valid one exists (edge-reported, IPv4-only supernode). Must be called with
@@ -4629,25 +4644,22 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                const n2n_sock_t * ipv6_candidate )
 {
     int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family != 0 && lan_sock->port != 0 &&
+                    is_private_lan_sock(lan_sock) &&
                     eee->my_public_sock.family == AF_INET &&
                     pub_sock->family == AF_INET &&
                     memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
     pending->p2p_is_lan = same_lan ? 1 : 0;
 
     if (same_lan) {
-        n2n_sock_t lan = *lan_sock;
+        n2n_sock_t lan = *lan_sock;   /* keep the peer's real LAN port */
         n2n_sock_str_t lanbuf;
-        lan.port = pub_sock->port;
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
                    sock_to_cstr(lanbuf, &lan));
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
-            n2n_sock_t lan = pending->sockets[1];
-            lan.port = pending->sockets[0].port;
-            send_register(eee, &lan);
+        if (pending->num_sockets >= 2 && is_private_lan_sock(&pending->sockets[1])) {
+            send_register(eee, &pending->sockets[1]);   /* real LAN port, not the public one */
         }
     }
 
@@ -5332,7 +5344,7 @@ process_n2n_packet:
 
                     if (!addr_changed) {
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                            pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                            is_private_lan_sock(&pi.sockets[1])) {
                             known->sockets[1] = pi.sockets[1];
                             known->num_sockets = 2;
                         }
@@ -5388,7 +5400,7 @@ process_n2n_packet:
                         pending->sockets[0] = pi.sockets[0];
                     }
                     if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                        pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                        is_private_lan_sock(&pi.sockets[1])) {
                         pending->sockets[1] = pi.sockets[1];
                         pending->num_sockets = 2;
                     }
@@ -5417,7 +5429,7 @@ process_n2n_packet:
                 pending->sockets[0] = pi.sockets[0];
                 pending->num_sockets = 1;
                 if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                    is_private_lan_sock(&pi.sockets[1])) {
                     pending->sockets[1] = pi.sockets[1];
                     pending->num_sockets = 2;
                 }
@@ -5468,7 +5480,7 @@ process_n2n_packet:
             else pending->sock = pi.sockets[0];
             pending->sockets[0] = pi.sockets[0];
             if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                is_private_lan_sock(&pi.sockets[1])) {
                 pending->sockets[1] = pi.sockets[1];
                 pending->num_sockets = 2;
             } else {
@@ -5499,15 +5511,11 @@ process_n2n_packet:
                 pending->lan_punch_start     = 0;
                 pending->lan_punch_done      = 0;
 
-                /* One REGISTER out now (r278 try_send_register), then punch. */
-                {
-                    n2n_sock_t *t = ( pending->sock.family == AF_INET ) ? &pending->sock : &pending->sock6;
-                    if ( t->family != 0 ) {
-                        send_register( eee, t );
-                        pending->register_retry_count = 1;
-                        pending->last_register_sent = n2n_now();
-                    }
-                }
+                /* LAN-first (same modem/router), then WAN: this is the only path
+                 * that actually uses the LAN socket from PEER_INFO. */
+                restart_punch_for_peer( eee, pending, pi.aflags,
+                                        &pi.sockets[0], &pi.sockets[1] );
+
                 /* Both sides publish their own endpoint before punching, so the
                  * SN holds a fresh address for each of them (1s global limit). */
                 if ( ( n2n_now() - eee->last_register_req ) >= 1 )
@@ -5517,7 +5525,6 @@ process_n2n_packet:
                 }
                 /* The handoff IS the fresh download: no query on its heels. */
                 pending->last_query_sent = n2n_now();
-                start_punch_now( eee, pending );
             }
 
             PEERS_UNLOCK(eee);
