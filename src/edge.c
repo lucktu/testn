@@ -5511,10 +5511,34 @@ process_n2n_packet:
                 pending->lan_punch_start     = 0;
                 pending->lan_punch_done      = 0;
 
-                /* LAN-first (same modem/router), then WAN: this is the only path
-                 * that actually uses the LAN socket from PEER_INFO. */
-                restart_punch_for_peer( eee, pending, pi.aflags,
-                                        &pi.sockets[0], &pi.sockets[1] );
+                /* One REGISTER out now (r278 try_send_register), then punch. */
+                {
+                    n2n_sock_t *t = ( pending->sock.family == AF_INET ) ? &pending->sock : &pending->sock6;
+                    if ( t->family != 0 ) {
+                        send_register( eee, t );
+                        pending->register_retry_count = 1;
+                        pending->last_register_sent = n2n_now();
+                    }
+                }
+                /* Same public IP (same router): also try the peer's LAN address.
+                 * The LAN phase retransmits for 3s and then falls back to WAN. */
+                if ( ( pi.aflags & N2N_AFLAGS_LOCAL_SOCKET ) &&
+                     is_private_lan_sock( &pending->sockets[1] ) &&
+                     eee->my_public_sock.family == AF_INET &&
+                     pending->sock.family == AF_INET &&
+                     memcmp( eee->my_public_sock.addr.v4, pending->sock.addr.v4, IPV4_SIZE ) == 0 )
+                {
+                    n2n_sock_str_t lanbuf;
+                    pending->lan_punch_start = n2n_now();
+                    pending->lan_punch_done  = 0;
+                    traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
+                               sock_to_cstr(lanbuf, &pending->sockets[1]));
+                    send_register( eee, &pending->sockets[1] );
+                }
+                else
+                {
+                    start_punch_now( eee, pending );
+                }
 
                 /* Both sides publish their own endpoint before punching, so the
                  * SN holds a fresh address for each of them (1s global limit). */
