@@ -71,7 +71,6 @@
 #define PUNCH_PROBE_RESEND_SECS         5    /* sec: resend the PROBE every second for this long */
 #define PUNCH_PROBE_INTERVAL            1    /* sec: PROBE / REGISTER resend interval */
 #define PUNCH_REGISTER_MAX              3    /* REGISTER retransmits inside one window */
-#define PUNCH_MAX_RETRIES               5    /* punch batches before relay-only give-up */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
 
 /** maximum length of command line arguments */
@@ -1643,54 +1642,36 @@ static void send_probe_ack( n2n_edge_t * eee,
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
 
-/** One punch burst: a PROBE at every usable address family of the peer (r278 model,
- *  IPv6 first then IPv4). The family that completes the handshake first becomes the
- *  active direct path (set_peer_operational), the other stays unused. */
+/** One punch round: PROBE+REGISTER at every usable address family of the peer
+ *  (IPv6 first, then IPv4). Dual-path: a blocked family no longer starves the
+ *  punch; whichever family completes the handshake first becomes the active
+ *  direct path (set_peer_operational), the other stays unused. */
 static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
 {
     int we_have_ipv6 = (eee->own_ipv6.family == AF_INET6);
     int peer_has_ipv6 = (peer->sock6.family == AF_INET6 &&
                          !is_empty_ip_address(&peer->sock6));
-    if ( we_have_ipv6 && peer_has_ipv6 )
+    if ( we_have_ipv6 && peer_has_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr);
-    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 )
+        send_register(eee, &peer->sock6);
+    }
+    if ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) {
         send_probe(eee, &peer->sock, peer->mac_addr);
+        send_register(eee, &peer->sock);
+    }
 }
 
-/** Open the punch window for a peer (r278 model): one PROBE now, resent every second
+/** Start hole-punch for a peer (r278 model): one PROBE now, resent every second
  *  for 5s; the window closes after 7s. REGISTER retransmits are driven by
  *  check_punch_timeouts from register_retry_count. */
-static void start_punch_now( n2n_edge_t * eee, struct peer_info * peer )
-{
-    MACSTR_TMP(mac_tmp);
-
-    if (eee->use_ws) return;  /* WS mode: no P2P hole-punching */
-
-    int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
-                    ( peer->sock6.family == AF_INET6 &&
-                      !is_empty_ip_address(&peer->sock6) &&
-                      eee->own_ipv6.family == AF_INET6 );
-    if ( !can_punch ) return;   /* no usable route to punch */
-
-    peer->punch_wait_until = 0;
-    peer->punch_start_time = n2n_now();
-    peer->last_punch_probe = peer->punch_start_time;
-
-    traceEvent(TRACE_INFO, "hole-punch started for %s",
-               macaddr_str(mac_tmp, peer->mac_addr));
-    punch_round(eee, peer); /* one PROBE burst now; resent every second for 5s */
-}
-
-/** Start a punch batch: publish our own endpoint to the SN, then immediately query the
- *  peer's endpoint and fire the first PROBE (r278 model, no artificial delay). */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
 {
     MACSTR_TMP(mac_tmp);
 
     if (eee->use_ws) return;  /* WS mode: no P2P hole-punching */
 
-    if ( peer->punch_failed ) return;            /* already gave up */
-    if ( peer->punch_start_time != 0 ) return;   /* already in progress */
+    if ( peer->punch_failed ) return;           /* already gave up */
+    if ( peer->punch_start_time != 0 ) return;  /* already in progress */
 
     int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
                     ( peer->sock6.family == AF_INET6 &&
@@ -1698,26 +1679,15 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
                       eee->own_ipv6.family == AF_INET6 );
     if ( !can_punch ) return;   /* no usable route to punch */
 
-    /* The registration is per edge, not per peer: one datagram refreshes our
-     * endpoint for every pair, so limit it to once a second. */
-    if ( ( n2n_now() - eee->last_register_req ) >= 1 )
-    {
-        send_register_super( eee, &(eee->supernode), 1, 0, NULL );   /* our own latest endpoint, registered first */
-        eee->last_register_req = n2n_now();
-    }
-
-    /* No wait: the QUERY and the first PROBE go out in parallel, exactly like r278. */
-    send_query_peer( eee, peer->mac_addr );
-    peer->last_query_sent = n2n_now();
-
-    traceEvent(TRACE_INFO, "hole-punch: own endpoint registered, querying %s and punching now",
+    peer->punch_start_time = n2n_now();
+    peer->last_punch_probe = peer->punch_start_time;
+    traceEvent(TRACE_INFO, "hole-punch started for %s",
                macaddr_str(mac_tmp, peer->mac_addr));
-
-    start_punch_now( eee, peer );
+    punch_round(eee, peer); /* one PROBE burst now; resent every second for 5s */
 }
 
 /** r278 punch window: PROBE resent every second for 5s, window closes at 7s;
- *  after a give-up retry every 40s (max PUNCH_MAX_RETRIES). */
+ *  after a give-up retry every 40s (max 3). */
 static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
 {
     struct peer_info * scan = eee->pending_peers;
@@ -1800,7 +1770,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             continue;
         } else if ( scan->punch_failed )
         {
-            if ( scan->punch_retry_count >= PUNCH_MAX_RETRIES ) {
+            if ( scan->punch_retry_count >= 3 ) {
                 prev = scan;
                 scan = scan->next;
                 continue;
@@ -1808,7 +1778,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             if ( (now - scan->punch_reset_time) > 40 )
             {
                 scan->punch_retry_count++;
-                if ( scan->punch_retry_count >= PUNCH_MAX_RETRIES ) {
+                if ( scan->punch_retry_count >= 3 ) {
                     traceEvent(TRACE_NORMAL, "Giving up on %s after %u punch retries, relay only",
                                PEER_ID(mac_tmp, scan),
                                scan->punch_retry_count);
@@ -1823,9 +1793,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->register_retry_count = 0;
                 scan->last_register_sent = 0;
                 scan->last_punch_probe = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/%u)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_retry_count, PUNCH_MAX_RETRIES);
+                           scan->punch_retry_count);
                 start_punch(eee, scan);
             }
         }
@@ -4612,19 +4582,12 @@ static void readFromMgmtSocket(n2n_edge_t *eee, int *keep_running) {
            (struct sockaddr*) &sender_sock, i);
 }
 
-/* LAN punch targets must be a private IPv4 endpoint: never a public address and
- * never an IPv6 one (a mislabelled LAN slot breaks same-modem punching). */
+/** True when the socket is a peer's private LAN endpoint. Only such a socket
+ *  may be used for same-ONU direct (two edges behind the same public IP). */
 static int is_private_lan_sock( const n2n_sock_t * s )
 {
-    const uint8_t * a;
-
-    if ( !s || s->family != AF_INET )
-        return 0;
-
-    a = s->addr.v4;
-    return ( a[0] == 10 ||
-             (a[0] == 172 && a[1] >= 16 && a[1] <= 31) ||
-             (a[0] == 192 && a[1] == 168) );
+    return s && s->family == AF_INET && s->port != 0 &&
+           nat_addr_private( s->addr.v4 );
 }
 
 /** Attempt LAN / IPv4 direct registration for a peer described by a PEER_INFO:
@@ -4646,15 +4609,18 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
     pending->p2p_is_lan = same_lan ? 1 : 0;
 
     if (same_lan) {
-        n2n_sock_t lan = *lan_sock;   /* keep the peer's real LAN port */
+        n2n_sock_t lan = *lan_sock;
         n2n_sock_str_t lanbuf;
+        /* Keep the peer's real LAN port: behind double NAT it differs from the
+         * public one, and overriding it made every LAN attempt fail. */
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
                    sock_to_cstr(lanbuf, &lan));
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
         if (pending->num_sockets >= 2 && is_private_lan_sock(&pending->sockets[1])) {
-            send_register(eee, &pending->sockets[1]);   /* real LAN port, not the public one */
+            n2n_sock_t lan = pending->sockets[1];
+            send_register(eee, &lan);
         }
     }
 
@@ -5342,6 +5308,8 @@ process_n2n_packet:
                             is_private_lan_sock(&pi.sockets[1])) {
                             known->sockets[1] = pi.sockets[1];
                             known->num_sockets = 2;
+                        } else {
+                            known->num_sockets = 1;
                         }
                         if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
                             known->sock6 = pi.sock6;
@@ -5398,6 +5366,8 @@ process_n2n_packet:
                         is_private_lan_sock(&pi.sockets[1])) {
                         pending->sockets[1] = pi.sockets[1];
                         pending->num_sockets = 2;
+                    } else {
+                        pending->num_sockets = 1;
                     }
                     if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
                         pending->sock6 = pi.sock6;
@@ -5515,35 +5485,27 @@ process_n2n_packet:
                         pending->last_register_sent = n2n_now();
                     }
                 }
-                /* Same public IP (same router): also try the peer's LAN address.
-                 * The LAN phase retransmits for 3s and then falls back to WAN. */
-                if ( ( pi.aflags & N2N_AFLAGS_LOCAL_SOCKET ) &&
-                     is_private_lan_sock( &pending->sockets[1] ) &&
-                     eee->my_public_sock.family == AF_INET &&
-                     pending->sock.family == AF_INET &&
-                     memcmp( eee->my_public_sock.addr.v4, pending->sock.addr.v4, IPV4_SIZE ) == 0 )
+                /* Same public IP (same ONU) and a real private LAN endpoint:
+                 * try the LAN path first — it bypasses the NAT hairpin that
+                 * makes the WAN path fail between peers on the same router. */
                 {
-                    n2n_sock_str_t lanbuf;
-                    pending->lan_punch_start = n2n_now();
-                    pending->lan_punch_done  = 0;
-                    traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
-                               sock_to_cstr(lanbuf, &pending->sockets[1]));
-                    send_register( eee, &pending->sockets[1] );
+                    int same_public = ( eee->my_public_sock.family == AF_INET &&
+                                        pending->sock.family == AF_INET &&
+                                        pending->num_sockets == 2 &&
+                                        is_private_lan_sock(&pending->sockets[1]) &&
+                                        0 == memcmp(eee->my_public_sock.addr.v4,
+                                                    pending->sock.addr.v4, IPV4_SIZE) );
+                    if ( same_public ) {
+                        n2n_sock_str_t lanbuf;
+                        pending->lan_punch_start = n2n_now();
+                        pending->lan_punch_done  = 0;
+                        traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
+                                   sock_to_cstr(lanbuf, &pending->sockets[1]));
+                        send_register( eee, &pending->sockets[1] );
+                    } else {
+                        start_punch( eee, pending );
+                    }
                 }
-                else
-                {
-                    start_punch_now( eee, pending );
-                }
-
-                /* Both sides publish their own endpoint before punching, so the
-                 * SN holds a fresh address for each of them (1s global limit). */
-                if ( ( n2n_now() - eee->last_register_req ) >= 1 )
-                {
-                    send_register_super( eee, &(eee->supernode), 1, 0, NULL );
-                    eee->last_register_req = n2n_now();
-                }
-                /* The handoff IS the fresh download: no query on its heels. */
-                pending->last_query_sent = n2n_now();
             }
 
             PEERS_UNLOCK(eee);

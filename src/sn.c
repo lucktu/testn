@@ -1108,11 +1108,33 @@ static int is_private_ipv4(const uint8_t addr[IPV4_SIZE])
     return 0;
 }
 
-/* A LAN socket is a usable punch target only if it is a private IPv4 endpoint:
- * a public or IPv6 address in that slot sends peers punching into the void. */
-static int is_usable_lan_sock( const n2n_sock_t * s )
+/* A socket qualifies as the peer's LAN endpoint only when it really is a
+ * private IPv4 address with a port. Anything else (IPv6, public IPv4) must
+ * never occupy sockets[1]: the edges use that slot for same-ONU direct. */
+static int is_usable_lan_sock(const n2n_sock_t *s)
 {
-    return ( s && s->family == AF_INET && s->port != 0 && is_private_ipv4(s->addr.v4) );
+    return s && s->family == AF_INET && s->port != 0 &&
+           is_private_ipv4(s->addr.v4);
+}
+
+/* Rebuild the hole-punch address array of an edge:
+ *   sockets[0] = the public endpoint it registered from (IPv4 preferred; IPv6
+ *                travels separately in sock6 / N2N_AFLAGS_IPV6_SOCKET),
+ *   sockets[1] = its private LAN IPv4 — this is what lets two edges behind the
+ *                same public IP (same ONU) reach each other directly.
+ * The array never holds more than two entries, so PEER_INFO can never read
+ * past it and the LAN slot can never be overwritten by an IPv6 address. */
+static void sn_rebuild_sockets( struct peer_info *scan, const n2n_sock_t *local_sock )
+{
+    scan->num_sockets = 0;
+    if (scan->sock.family == AF_INET) {
+        scan->sockets[scan->num_sockets++] = scan->sock;
+    } else if (scan->sock6.family == AF_INET6) {
+        scan->sockets[scan->num_sockets++] = scan->sock6;
+    }
+    if (is_usable_lan_sock(local_sock) && scan->num_sockets < 2) {
+        scan->sockets[scan->num_sockets++] = *local_sock;
+    }
 }
 
 /* Find a live promoted entry (mac + community, not expired).
@@ -1665,18 +1687,8 @@ static int update_edge( n2n_sn_t * sss,
         sss->edges = scan;
 
         /* Build sockets array for hole-punching.
-        * sockets[0] = primary (connect_family), sock6 = IPv6 (if available) */
-        scan->num_sockets = 0;
-        if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-            scan->sockets[scan->num_sockets++] = scan->sock6;
-        } else if (scan->sock.family == AF_INET) {
-            scan->sockets[scan->num_sockets++] = scan->sock;
-        } else if (scan->sock6.family == AF_INET6) {
-            scan->sockets[scan->num_sockets++] = scan->sock6;
-        }
-        if (local_sock_ena && local_sock) {
-            scan->sockets[scan->num_sockets++] = *local_sock;
-        }
+        * sockets[0] = public endpoint, sockets[1] = private LAN (if any) */
+        sn_rebuild_sockets( scan, local_sock_ena ? local_sock : NULL );
 
         {
             struct in_addr vip_addr;
@@ -1770,33 +1782,13 @@ static int update_edge( n2n_sn_t * sss,
                 if (sender_sock->family == AF_INET6) {
                     int had_sock6 = (scan->sock6.family == AF_INET6);
                     memcpy(&scan->sock6, sender_sock, sizeof(n2n_sock_t));
-                    /* sockets[0] must stay the public address and sockets[1] the LAN
-                     * socket: peers read sockets[1] as their LAN punch target. */
-                    scan->num_sockets = 0;
-                    if (scan->sock.family == AF_INET) {
-                        scan->sockets[scan->num_sockets++] = scan->sock;
-                    } else if (scan->sock6.family == AF_INET6) {
-                        scan->sockets[scan->num_sockets++] = scan->sock6;
-                    }
-                    if (local_sock_ena && is_usable_lan_sock(local_sock)) {
-                        scan->sockets[scan->num_sockets++] = *local_sock;
-                    }
+                    sn_rebuild_sockets( scan, local_sock_ena ? local_sock : NULL );
                     scan->last_seen = now;
                     return had_sock6 ? 0 : 1;
                 }
                 /* IPv4 alt: primary was IPv6 */
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
-                /* sockets[0] must stay the public address and sockets[1] the LAN
-                 * socket: peers read sockets[1] as their LAN punch target. */
-                scan->num_sockets = 0;
-                if (scan->sock.family == AF_INET) {
-                    scan->sockets[scan->num_sockets++] = scan->sock;
-                } else if (scan->sock6.family == AF_INET6) {
-                    scan->sockets[scan->num_sockets++] = scan->sock6;
-                }
-                if (local_sock_ena && is_usable_lan_sock(local_sock)) {
-                    scan->sockets[scan->num_sockets++] = *local_sock;
-                }
+                sn_rebuild_sockets( scan, local_sock_ena ? local_sock : NULL );
                 scan->last_seen = now;
                 return 1;
             }
@@ -1831,18 +1823,8 @@ static int update_edge( n2n_sn_t * sss,
                         sock_to_cstr( sockbuf, sender_sock ) );
 
             /* Build sockets array for hole-punching.
-            * sockets[0] = primary (connect_family), sock6 = IPv6 (if available) */
-            scan->num_sockets = 0;
-            if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-                scan->sockets[scan->num_sockets++] = scan->sock6;
-            } else if (scan->sock.family == AF_INET) {
-                scan->sockets[scan->num_sockets++] = scan->sock;
-            } else if (scan->sock6.family == AF_INET6) {
-                scan->sockets[scan->num_sockets++] = scan->sock6;
-            }
-            if (local_sock_ena && local_sock) {
-                scan->sockets[scan->num_sockets++] = *local_sock;
-            }
+            * sockets[0] = public endpoint, sockets[1] = private LAN (if any) */
+            sn_rebuild_sockets( scan, local_sock_ena ? local_sock : NULL );
 
             scan->last_seen = now;
             return 3;  /* known edge whose address changed: the community must
@@ -3928,10 +3910,8 @@ static int process_udp( n2n_sn_t * sss,
             }
             struct sn_punch_pair *qpair = sn_pair_find( sss, cmn.community,
                                                         query.srcMac, query.targetMac );
-            /* Every punch starts with a fresh download, so every QUERY gets both
-             * handoffs (1s rate limit): A learns B's current endpoint and B is
-             * woken with A's, which is what makes the punch bidirectional. */
-            int reply = pair_new || !qpair || ( now - qpair->last_wake ) >= 1;
+            int reply = pair_new || !qpair ||
+                        ( now - qpair->last_exchanged ) >= PUNCH_QUERY_REFRESH_SECS;
             if ( reply )
             {
             memset( &cmn2, 0, sizeof(cmn2) );
@@ -4039,9 +4019,6 @@ static int process_udp( n2n_sn_t * sss,
                                macaddr_str(mac_buf, query.targetMac));
                 }
             }
-
-            if ( qpair && reply )
-                qpair->last_wake = now;
         }
     }
     else if ( msg_type == MSG_TYPE_REGISTER_SUPER )

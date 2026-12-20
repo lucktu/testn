@@ -274,7 +274,6 @@ struct peer_info {
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
-    time_t              punch_wait_until;  /* 0 = no batch pending; else send QUERY at this time */
     time_t              last_punch_probe;  /* time the last punch PROBE went out (1s resend) */
     uint8_t             register_retry_count; /* punch-window REGISTER retransmits sent so far */
     time_t              last_register_sent;   /* time the last punch REGISTER went out */
@@ -313,7 +312,6 @@ struct sn_punch_pair {
     time_t              b_reg;          /* last round REGISTER_SUPER time of edge_b */
     time_t              last_exchanged; /* last handoff exchange time (0 = none yet) */
     time_t              last_activity;  /* last QUERY touching this pair (purge key) */
-    time_t              last_wake;      /* last punch handoff exchange (1s rate limit) */
     /* Round-start sync: defer the near side so both punch together. */
     int64_t             sync_send_ms;   /* ms: first handoff send time (measurement start) */
     int64_t             sync_reg_a_ms;  /* ms: edge_a's first registration after the start */
