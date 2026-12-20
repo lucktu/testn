@@ -66,7 +66,6 @@
 #define TAP_RESTART_RETRY_INTERVAL      (10) /* sec. Retry gap after a failed TAP reopen. */
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
-#define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
 #define PUNCH_TIMEOUT                   7    /* sec: one punch window lasts this long */
 #define PUNCH_PROBE_RESEND_SECS         5    /* sec: resend the PROBE every second for this long */
 #define PUNCH_PROBE_INTERVAL            1    /* sec: PROBE / REGISTER resend interval */
@@ -5414,13 +5413,8 @@ process_n2n_packet:
             }
 
             if (known) {
-                /* Skip punch handover for a live direct peer. */
-                if (known->direct_seen != 0 &&
-                    (n2n_now() - known->direct_seen) < PUNCH_DIRECT_ALIVE_SECS) {
-                    PEERS_UNLOCK(eee);
-                    return 1;
-                }
-
+                /* r278: no "live direct link" exemption — a PUNCH handoff always
+                 * moves the peer back to pending and re-arms the window. */
                 struct peer_info *prev = NULL, *scan = eee->known_peers;
                 while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
                     prev = scan; scan = scan->next;
@@ -5462,49 +5456,45 @@ process_n2n_packet:
             }
             pending->last_seen = n2n_now();
 
-            /* r278 model: every punch handoff re-arms the window. Only a live
-             * direct link is left alone. The window itself is bounded (7s) and
-             * the handoff supply is rate-limited by QUERY, so this cannot spin. */
-            int direct_alive = ( pending->direct_seen != 0 &&
-                                 ( n2n_now() - pending->direct_seen ) < PUNCH_DIRECT_ALIVE_SECS );
-            if ( !direct_alive )
-            {
-                pending->punch_start_time    = 0;
-                pending->punch_failed        = 0;
-                pending->register_retry_count = 0;
-                pending->last_register_sent  = 0;
-                pending->lan_punch_start     = 0;
-                pending->lan_punch_done      = 0;
+            /* r278 model: every punch handoff clears the local punch state and
+             * re-arms the window, with no "direct link still alive" exemption. */
+            pending->punch_start_time    = 0;
+            pending->punch_failed        = 0;
+            pending->register_retry_count = 0;
+            pending->last_register_sent  = 0;
+            pending->lan_punch_start     = 0;
+            pending->lan_punch_done      = 0;
 
-                /* One REGISTER out now (r278 try_send_register), then punch. */
-                {
-                    n2n_sock_t *t = ( pending->sock.family == AF_INET ) ? &pending->sock : &pending->sock6;
-                    if ( t->family != 0 ) {
-                        send_register( eee, t );
-                        pending->register_retry_count = 1;
-                        pending->last_register_sent = n2n_now();
-                    }
+            /* One REGISTER to the peer and one to the supernode (r278
+             * try_send_register), then punch. */
+            {
+                n2n_sock_t *t = ( pending->sock.family == AF_INET ) ? &pending->sock : &pending->sock6;
+                if ( t->family != 0 ) {
+                    send_register( eee, t );
+                    send_register( eee, &(eee->supernode) );
+                    pending->register_retry_count = 1;
+                    pending->last_register_sent = n2n_now();
                 }
-                /* Same public IP (same ONU) and a real private LAN endpoint:
-                 * try the LAN path first — it bypasses the NAT hairpin that
-                 * makes the WAN path fail between peers on the same router. */
-                {
-                    int same_public = ( eee->my_public_sock.family == AF_INET &&
-                                        pending->sock.family == AF_INET &&
-                                        pending->num_sockets == 2 &&
-                                        is_private_lan_sock(&pending->sockets[1]) &&
-                                        0 == memcmp(eee->my_public_sock.addr.v4,
-                                                    pending->sock.addr.v4, IPV4_SIZE) );
-                    if ( same_public ) {
-                        n2n_sock_str_t lanbuf;
-                        pending->lan_punch_start = n2n_now();
-                        pending->lan_punch_done  = 0;
-                        traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
-                                   sock_to_cstr(lanbuf, &pending->sockets[1]));
-                        send_register( eee, &pending->sockets[1] );
-                    } else {
-                        start_punch( eee, pending );
-                    }
+            }
+            /* Same public IP (same ONU) and a real private LAN endpoint:
+             * try the LAN path first — it bypasses the NAT hairpin that
+             * makes the WAN path fail between peers on the same router. */
+            {
+                int same_public = ( eee->my_public_sock.family == AF_INET &&
+                                    pending->sock.family == AF_INET &&
+                                    pending->num_sockets == 2 &&
+                                    is_private_lan_sock(&pending->sockets[1]) &&
+                                    0 == memcmp(eee->my_public_sock.addr.v4,
+                                                pending->sock.addr.v4, IPV4_SIZE) );
+                if ( same_public ) {
+                    n2n_sock_str_t lanbuf;
+                    pending->lan_punch_start = n2n_now();
+                    pending->lan_punch_done  = 0;
+                    traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
+                               sock_to_cstr(lanbuf, &pending->sockets[1]));
+                    send_register( eee, &pending->sockets[1] );
+                } else {
+                    start_punch( eee, pending );
                 }
             }
 
