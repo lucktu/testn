@@ -5844,12 +5844,11 @@ process_n2n_packet:
             }
 
             if (known) {
-                /* Skip punch handover for a live direct peer. */
-                if (known->direct_seen != 0 &&
-                    (n2n_now() - known->direct_seen) < PUNCH_DIRECT_ALIVE_SECS) {
-                    PEERS_UNLOCK(eee);
-                    return 1;
-                }
+                /* PUNCH handover is honoured unconditionally: whoever starts a
+                 * punch makes this side re-arm the window too, even if a direct
+                 * link is believed alive. Dropping it here made the peer's
+                 * punch single-sided (it punches, we ignore) whenever the two
+                 * sides disagreed about the link state. */
 
                 struct peer_info *prev = NULL, *scan = eee->known_peers;
                 while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
@@ -5870,11 +5869,6 @@ process_n2n_packet:
                 memcpy(pending->mac_addr, pi.mac, N2N_MAC_SIZE);
                 peer_list_add(&eee->pending_peers, pending);
             }
-
-            /* Snapshot pre-refresh addresses: a genuinely new PUNCH address restarts
-             * the punch; a same-address per-round handoff must not. */
-            n2n_sock_t prev_sock  = pending->sock;
-            n2n_sock_t prev_sock6 = pending->sock6;
 
             if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
             else pending->sock = pi.sockets[0];
@@ -5897,24 +5891,11 @@ process_n2n_packet:
             }
             pending->last_seen = n2n_now();
 
-            int addr_changed =
-                ( prev_sock.family  != pending->sock.family  ||
-                  sock_equal( &prev_sock,  &pending->sock  ) != 0 ) ||
-                ( prev_sock6.family != pending->sock6.family ||
-                  sock_equal( &prev_sock6, &pending->sock6 ) != 0 );
-
-            /* Same-address handoff must NOT restart the punch: that would
-             * re-arm rounds endlessly (direct link / QUERY-PUNCH loop / retry chain). */
-            int direct_alive = ( pending->direct_seen != 0 &&
-                                 ( n2n_now() - pending->direct_seen ) < PUNCH_DIRECT_ALIVE_SECS );
-            int punch_running = ( pending->punch_start_time != 0 ||
-                                  pending->lan_punch_start != 0 );
-            if ( addr_changed ||
-                 ( !punch_running && !direct_alive ) )
-            {
-                restart_punch_for_peer( eee, pending, pi.aflags,
-                                        &pi.sockets[0], &pi.sockets[1] );
-            }
+            /* Every PUNCH handover re-arms the window, same address or not:
+             * the initiating side already restarted its own countdown, so
+             * staying put here would leave the two sides out of step. */
+            restart_punch_for_peer( eee, pending, pi.aflags,
+                                    &pi.sockets[0], &pi.sockets[1] );
 
             PEERS_UNLOCK(eee);
         }
