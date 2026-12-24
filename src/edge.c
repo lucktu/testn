@@ -67,8 +67,8 @@
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
 #define PUNCH_TIMEOUT                   7    /* sec: give up one punch attempt after this */
 #define PUNCH_RETX_WINDOW               5    /* sec: PROBE retransmit window from attempt start */
-#define PUNCH_RETRY_LIMIT               3    /* give-up retries (cone) */
-#define PUNCH_RETRY_LIMIT_SYM           4    /* give-up retries (symmetric) */
+#define PUNCH_RETRY_LIMIT               6    /* give-up retries (cone) */
+#define PUNCH_RETRY_LIMIT_SYM           8    /* give-up retries (symmetric) */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: spray spacing on retry attempts */
 #define PUNCH_WIN_RADIUS                10   /* ports sprayed around the primary target */
 #define PUNCH_WIN_RADIUS_SYM            16   /* ports sprayed when either side is symmetric */
@@ -1920,6 +1920,10 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
         {
             scan->punch_failed = 1;
             scan->punch_reset_time = now;
+            /* One REGISTER at the end of every batch: the supernode then holds
+             * our newest mapping when the next attempt starts, instead of an
+             * address learnt before the window opened. */
+            send_register_super(eee, &eee->supernode, 1, 0, NULL);
             traceEvent(TRACE_INFO, "punch timed out for %s",
                        PEER_ID(mac_tmp, scan));
         }
@@ -1996,7 +2000,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan = scan->next;
                 continue;
             }
-            if ( (now - scan->punch_reset_time) > 40 )
+            if ( (now - scan->punch_reset_time) > 10 )
             {
                 scan->punch_retry_count++;
                 if ( scan->punch_retry_count >= punch_retry_limit_for(eee, scan) ) {
@@ -5076,7 +5080,13 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
 
     pending->punch_failed = 0;
     pending->punch_start_time = 0;
-    pending->punch_retry_count = 0;
+    /* External punch restarts the window (follow), but NOT the batch budget:
+     * our own QUERY makes the supernode push a handoff back to us, and zeroing
+     * the counter here turned every retry back into "attempt 0" - the spray
+     * rounds never ran and Giving up was never reached. Only revive a peer
+     * that had already exhausted its retries. */
+    if ( pending->punch_retry_count >= punch_retry_limit_for(eee, pending) )
+        pending->punch_retry_count = 0;
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
     pending->register_retry_count = 0;
