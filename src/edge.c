@@ -67,8 +67,8 @@
 #define TRANSOP_TICK_INTERVAL           (10) /* sec */
 #define PUNCH_TIMEOUT                   7    /* sec: give up one punch attempt after this */
 #define PUNCH_RETX_WINDOW               5    /* sec: PROBE retransmit window from attempt start */
-#define PUNCH_RETRY_LIMIT               6    /* give-up retries (cone) */
-#define PUNCH_RETRY_LIMIT_SYM           8    /* give-up retries (symmetric) */
+#define PUNCH_RETRY_LIMIT               3    /* give-up retries (cone) */
+#define PUNCH_RETRY_LIMIT_SYM           4    /* give-up retries (symmetric) */
 #define PUNCH_ROUND_INTERVAL            2    /* sec: spray spacing on retry attempts */
 #define PUNCH_WIN_RADIUS                10   /* ports sprayed around the primary target */
 #define PUNCH_WIN_RADIUS_SYM            16   /* ports sprayed when either side is symmetric */
@@ -1920,10 +1920,6 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
         {
             scan->punch_failed = 1;
             scan->punch_reset_time = now;
-            /* One REGISTER at the end of every batch: the supernode then holds
-             * our newest mapping when the next attempt starts, instead of an
-             * address learnt before the window opened. */
-            send_register_super(eee, &eee->supernode, 1, 0, NULL);
             traceEvent(TRACE_INFO, "punch timed out for %s",
                        PEER_ID(mac_tmp, scan));
         }
@@ -2000,7 +1996,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan = scan->next;
                 continue;
             }
-            if ( (now - scan->punch_reset_time) > 10 )
+            if ( (now - scan->punch_reset_time) > 40 )
             {
                 scan->punch_retry_count++;
                 if ( scan->punch_retry_count >= punch_retry_limit_for(eee, scan) ) {
@@ -5073,20 +5069,23 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
                                     struct peer_info * pending,
                                     uint16_t aflags,
                                     const n2n_sock_t * pub_sock,
-                                    const n2n_sock_t * lan_sock )
+                                    const n2n_sock_t * lan_sock,
+                                    int addr_changed )
 {
     if ( eee->use_ws )
         return;
 
     pending->punch_failed = 0;
-    pending->punch_start_time = 0;
-    /* External punch restarts the window (follow), but NOT the batch budget:
-     * our own QUERY makes the supernode push a handoff back to us, and zeroing
-     * the counter here turned every retry back into "attempt 0" - the spray
-     * rounds never ran and Giving up was never reached. Only revive a peer
-     * that had already exhausted its retries. */
-    if ( pending->punch_retry_count >= punch_retry_limit_for(eee, pending) )
+    /* Restart the retry budget only for a NEW endpoint, or for a peer that had
+     * already exhausted it. The QUERY we send from a retry round comes back as
+     * a handover carrying the very same address, and zeroing the counter there
+     * kept every retry stuck at "attempt 0" (plain PROBE only: no spray, and
+     * Giving up was never reached). A peer that restarted with a new NAT port
+     * does change the address - it gets a fresh budget. */
+    if ( addr_changed ||
+         pending->punch_retry_count >= punch_retry_limit_for(eee, pending) )
         pending->punch_retry_count = 0;
+    pending->punch_start_time = 0;
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
     pending->register_retry_count = 0;
@@ -5099,14 +5098,15 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
      * through their private addresses (the WAN path dies on NAT hairpin).
      * Previously a dual-stack supernode took a branch that only REGISTERed to
      * sock6, so such peers never tried LAN and same-ONU direct always failed. */
-    try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending,
-                       ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
-                         !eee->sn_ipv6_support ) ? &pending->sock6 : NULL );
+    try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, NULL );
 
-    /* Dual-stack supernode: sock6 is a real observed endpoint - probe it in
-     * parallel (the LAN/WAN flow above already started the IPv4 side). */
-    if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
-         eee->sn_ipv6_support )
+    /* IPv6: as soon as BOTH sides have a public IPv6 address, REGISTER it in
+     * parallel. The supernode's own stack support is irrelevant - the peer's
+     * address came from its own registration and our own_v6 came from the SN
+     * reflection, so a dual-stack pair can punch over IPv6 even when the SN
+     * itself only talks IPv4. */
+    if ( pending->sock6.family == AF_INET6 && !is_empty_ip_address(&pending->sock6) &&
+         eee->own_ipv6.family == AF_INET6 && eee->udp_sock6 != -1 )
     {
         try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
     }
@@ -5821,7 +5821,8 @@ process_n2n_packet:
                     /* Do not refresh last_seen: SN metadata is not peer traffic. */
                     if (addr_changed && was_communicating)
                         restart_punch_for_peer(eee, pending, pi.aflags,
-                                               &pi.sockets[0], &pi.sockets[1]);
+                                               &pi.sockets[0], &pi.sockets[1],
+                                               addr_changed);
                     PEERS_UNLOCK(eee);
                     if (eee->enable_gaming_mode && pi.assigned_ip != 0)
                         send_gaming_arp_probe(eee, pi.assigned_ip);
@@ -5880,6 +5881,22 @@ process_n2n_packet:
                 peer_list_add(&eee->pending_peers, pending);
             }
 
+            /* New endpoint? A handover caused by our own QUERY carries the very
+             * same address; only a real change (e.g. the peer restarted and got
+             * a new NAT port) restarts the retry budget. */
+            int punch_addr_changed = 0;
+            if (pi.sockets[0].family == AF_INET6) {
+                punch_addr_changed = (pending->sock6.family != AF_INET6 ||
+                                      pending->sock6.port != pi.sockets[0].port ||
+                                      memcmp(pending->sock6.addr.v6, pi.sockets[0].addr.v6,
+                                             IPV6_SIZE) != 0);
+            } else if (pi.sockets[0].family == AF_INET) {
+                punch_addr_changed = (pending->sock.family != AF_INET ||
+                                      pending->sock.port != pi.sockets[0].port ||
+                                      memcmp(pending->sock.addr.v4, pi.sockets[0].addr.v4,
+                                             IPV4_SIZE) != 0);
+            }
+
             if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
             else pending->sock = pi.sockets[0];
             pending->sockets[0] = pi.sockets[0];
@@ -5905,7 +5922,8 @@ process_n2n_packet:
              * the initiating side already restarted its own countdown, so
              * staying put here would leave the two sides out of step. */
             restart_punch_for_peer( eee, pending, pi.aflags,
-                                    &pi.sockets[0], &pi.sockets[1] );
+                                    &pi.sockets[0], &pi.sockets[1],
+                                    punch_addr_changed );
 
             PEERS_UNLOCK(eee);
         }
