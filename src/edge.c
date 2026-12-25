@@ -5724,7 +5724,6 @@ process_n2n_packet:
 
             if (!do_punch) {
                 int addr_changed = 0;
-                int was_communicating = 0;
                 if (known) {
                     /* During "f" sync: preserve existing P2P, skip address change detection */
                     if (eee->peer_sync_active && known->direct_seen != 0) {
@@ -5780,9 +5779,6 @@ process_n2n_packet:
                     }
                 }
                 if (pending) {
-                    /* Communicating = direct link or heard recently; only its address change restarts the punch. */
-                    was_communicating = (pending->direct_seen != 0 ||
-                                         (now - pending->last_seen) <= PUNCH_ACTIVE_WINDOW);
                     if (!addr_changed) {
                         /* Peer already in pending: detect a change against its current address too. */
                         if (pi.sockets[0].family == AF_INET) {
@@ -5819,7 +5815,12 @@ process_n2n_packet:
                         if (nt) pending->nat_type = nt;
                     }
                     /* Do not refresh last_seen: SN metadata is not peer traffic. */
-                    if (addr_changed && was_communicating)
+                    /* Any address change on either side of an established pair
+                     * restarts the punch immediately. The old "heard recently"
+                     * gate never held for a direct link: while it works no
+                     * traffic reaches the SN, so nothing looked communicating
+                     * and the pair silently stayed on relay after a re-mapping. */
+                    if (addr_changed)
                         restart_punch_for_peer(eee, pending, pi.aflags,
                                                &pi.sockets[0], &pi.sockets[1],
                                                addr_changed);
