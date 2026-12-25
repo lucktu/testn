@@ -5854,13 +5854,54 @@ process_n2n_packet:
                 return 1;
             }
 
-            if (known) {
-                /* PUNCH handover is honoured unconditionally: whoever starts a
-                 * punch makes this side re-arm the window too, even if a direct
-                 * link is believed alive. Dropping it here made the peer's
-                 * punch single-sided (it punches, we ignore) whenever the two
-                 * sides disagreed about the link state. */
+            /* New endpoint? A handover caused by our own QUERY carries the very
+             * same address; only a real change (e.g. the peer restarted and got
+             * a new NAT port) means the direct link has to be rebuilt. */
+            int punch_addr_changed = 0;
+            {
+                const struct peer_info *ref = known ? known : pending;
+                if (ref && pi.sockets[0].family == AF_INET6) {
+                    punch_addr_changed = (ref->sock6.family != AF_INET6 ||
+                                          ref->sock6.port != pi.sockets[0].port ||
+                                          memcmp(ref->sock6.addr.v6, pi.sockets[0].addr.v6,
+                                                 IPV6_SIZE) != 0);
+                } else if (ref && pi.sockets[0].family == AF_INET) {
+                    punch_addr_changed = (ref->sock.family != AF_INET ||
+                                          ref->sock.port != pi.sockets[0].port ||
+                                          memcmp(ref->sock.addr.v4, pi.sockets[0].addr.v4,
+                                                 IPV4_SIZE) != 0);
+                }
+            }
 
+            /* The keepalive is the ONLY authority that tears a direct link down.
+             * When the peer is still known, its address did not change and the
+             * keepalive has not declared it dead (direct_seen != 0), keep the
+             * link: answer the handover with a single REGISTER so the peer can
+             * confirm the same path, and do not re-punch. PUNCH may build links,
+             * it must not break them - otherwise every handover (including the
+             * echo of our own QUERY) dropped a healthy direct link to relay. */
+            if ( known && !punch_addr_changed && known->direct_seen != 0 )
+            {
+                if (pi.version[0]) strncpy(known->version, pi.version, sizeof(known->version) - 1);
+                if (pi.os_name[0]) strncpy(known->os_name, pi.os_name, sizeof(known->os_name) - 1);
+                if (pi.assigned_ip) known->assigned_ip = pi.assigned_ip;
+                {
+                    uint8_t nt = N2N_NAT_FROM_AFLAGS(pi.aflags);
+                    if (nt) known->nat_type = nt;
+                }
+                if (known->sock.family == AF_INET)
+                    send_register(eee, &known->sock);
+                else if (known->sock6.family == AF_INET6)
+                    send_register(eee, &known->sock6);
+                traceEvent(TRACE_INFO, "PUNCH handover for %s: direct link kept",
+                           PEER_ID(mac_buf1, known));
+                PEERS_UNLOCK(eee);
+                return 1;
+            }
+
+            if (known) {
+                /* Address changed (or keepalive already declared it dead):
+                 * rebuild the link - move the peer back to pending and punch. */
                 struct peer_info *prev = NULL, *scan = eee->known_peers;
                 while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
                     prev = scan; scan = scan->next;
@@ -5879,22 +5920,6 @@ process_n2n_packet:
                 if (!pending) { PEERS_UNLOCK(eee); return 1; }
                 memcpy(pending->mac_addr, pi.mac, N2N_MAC_SIZE);
                 peer_list_add(&eee->pending_peers, pending);
-            }
-
-            /* New endpoint? A handover caused by our own QUERY carries the very
-             * same address; only a real change (e.g. the peer restarted and got
-             * a new NAT port) restarts the retry budget. */
-            int punch_addr_changed = 0;
-            if (pi.sockets[0].family == AF_INET6) {
-                punch_addr_changed = (pending->sock6.family != AF_INET6 ||
-                                      pending->sock6.port != pi.sockets[0].port ||
-                                      memcmp(pending->sock6.addr.v6, pi.sockets[0].addr.v6,
-                                             IPV6_SIZE) != 0);
-            } else if (pi.sockets[0].family == AF_INET) {
-                punch_addr_changed = (pending->sock.family != AF_INET ||
-                                      pending->sock.port != pi.sockets[0].port ||
-                                      memcmp(pending->sock.addr.v4, pi.sockets[0].addr.v4,
-                                             IPV4_SIZE) != 0);
             }
 
             if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
