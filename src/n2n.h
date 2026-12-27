@@ -272,8 +272,12 @@ struct peer_info {
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
-    uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
-    time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint8_t             punch_round;       /* legacy field (round flow replaced by 2371 probe/register retry flow) */
+    time_t              punch_round_time;  /* legacy field */
+    time_t              last_punch_probe;  /* time last hole-punch PROBE was sent */
+    uint8_t             register_retry_count; /* REGISTER retry attempts after PROBE_ACK */
+    time_t              last_register_sent;   /* time last REGISTER retry was sent */
+    uint8_t             psp_logged;        /* PsP log dedup flag */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     uint8_t             last_p2p_log_mac[N2N_MAC_SIZE]; /* per-peer P2P log dedup key */

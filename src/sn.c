@@ -3948,10 +3948,9 @@ static int process_udp( n2n_sn_t * sss,
                         pp->b_reg = now;
                 }
             }
-            struct sn_punch_pair *qpair = sn_pair_find( sss, cmn.community,
-                                                        query.srcMac, query.targetMac );
-            int reply = pair_new || !qpair ||
-                        ( now - qpair->last_exchanged ) >= PUNCH_QUERY_REFRESH_SECS;
+            /* 2371 流程：每次 QUERY_PEER 都立即回复并同步把请求方推给对端，
+             * 不再按 pair 轮次抑制回复。 */
+            int reply = 1;
             if ( reply )
             {
             memset( &cmn2, 0, sizeof(cmn2) );
