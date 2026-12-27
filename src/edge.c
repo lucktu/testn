@@ -2139,8 +2139,10 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                            macaddr_str(mac_tmp, scan->mac_addr), (long)idle);
             }
         } else {
-            /* Probe already sent: check if reply came back (direct packets only) */
-            if ( scan->direct_seen >= scan->last_probe_sent ) {
+            /* Probe already sent: check if reply came back. Any packet from the
+             * peer counts (relayed traffic proves it is alive too) - same
+             * criterion as the other two builds. */
+            if ( scan->last_seen >= scan->last_probe_sent ) {
                 /* Got a reply: reset */
                 scan->last_probe_sent = 0;
                 scan->keepalive_fails = 0;
