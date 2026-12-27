@@ -981,6 +981,11 @@ static ssize_t edge_send_to_sn( n2n_edge_t * eee,
     return sendto_sock(sock_for_dest(eee, &eee->supernode), pktbuf, idx, &eee->supernode);
 }
 
+static int is_private_lan_sock(const n2n_sock_t * s);
+static int is_public_wan_sock(const n2n_sock_t * s);
+static int is_public_wan4_sock(const n2n_sock_t * s);
+static int is_public_wan6_sock(const n2n_sock_t * s);
+
 /** Send a REGISTER packet to another edge.
  *  If temp_local_sock is provided, use it instead of eee->local_sock in the packet. */
 static void send_register_with_local( n2n_edge_t * eee,
@@ -1007,11 +1012,11 @@ static void send_register_with_local( n2n_edge_t * eee,
     idx=0;
     encode_mac( reg.srcMac, &idx, eee->device.mac_addr );
 
-    /* Use temp_local_sock if provided, otherwise use eee->local_sock */
-    if ( temp_local_sock && temp_local_sock->family != 0 ) {
+    /* Only advertise a validated private LAN endpoint. */
+    if ( temp_local_sock && is_private_lan_sock(temp_local_sock) ) {
         reg.sock = *temp_local_sock;
         cmn.flags |= N2N_FLAGS_SOCKET;
-    } else if ( eee->local_sock_ena ) {
+    } else if ( eee->local_sock_ena && is_private_lan_sock(&eee->local_sock) ) {
         reg.sock = eee->local_sock;
         cmn.flags |= N2N_FLAGS_SOCKET;
     }
@@ -1025,120 +1030,92 @@ static void send_register_with_local( n2n_edge_t * eee,
     sendto_sock( sock_for_dest(eee, remote_peer), pktbuf, idx, remote_peer );
 }
 
-/** Check if two IPv4 sockets are on the same /24 or /16 subnet */
-static int same_subnet(const n2n_sock_t *sock1, const n2n_sock_t *sock2) {
-    if (sock1->family == AF_INET && sock2->family == AF_INET) {
-        uint32_t addr1, addr2;
-        memcpy(&addr1, sock1->addr.v4, IPV4_SIZE);
-        memcpy(&addr2, sock2->addr.v4, IPV4_SIZE);
-        addr1 = ntohl(addr1);
-        addr2 = ntohl(addr2);
-        /* Check /24 subnet */
-        if ((addr1 & 0xFFFFFF00) == (addr2 & 0xFFFFFF00))
-            return 1;
-        /* Check /16 subnet */
-        if ((addr1 & 0xFFFF0000) == (addr2 & 0xFFFF0000))
-            return 1;
-    }
+/* ---- Endpoint classification helpers (single source of truth) ---- */
+
+/* RFC1918 private IPv4 (network-order bytes). */
+static int ipv4_is_rfc1918(const uint8_t * a)
+{
+    return (a[0] == 10) ||
+           (a[0] == 172 && (a[1] & 0xF0) == 16) ||
+           (a[0] == 192 && a[1] == 168);
+}
+
+/* Globally routable unicast IPv4 (network-order bytes). Rejects RFC1918,
+ * CGNAT 100.64/10, loopback, link-local, 0/8, multicast and 240/4. */
+static int ipv4_is_global_unicast(const uint8_t * a)
+{
+    if (a[0] == 0 || a[0] == 10 || a[0] == 127) return 0;
+    if (a[0] == 172 && (a[1] & 0xF0) == 16) return 0;
+    if (a[0] == 192 && a[1] == 168) return 0;
+    if (a[0] == 100 && (a[1] & 0xC0) == 64) return 0;   /* 100.64.0.0/10 CGNAT */
+    if (a[0] == 169 && a[1] == 254) return 0;           /* link-local */
+    if (a[0] >= 224) return 0;                          /* multicast + reserved */
+    return 1;
+}
+
+/* Globally routable unicast IPv6 (2000::/3 only; rejects ULA/link-local/loopback). */
+static int ipv6_is_global_unicast(const uint8_t * a)
+{
+    return (a[0] & 0xE0) == 0x20;
+}
+
+/* A usable LAN endpoint: IPv4, real port, RFC1918 address. */
+static int is_private_lan_sock(const n2n_sock_t * s)
+{
+    return (s && s->family == AF_INET && s->port != 0 &&
+            ipv4_is_rfc1918(s->addr.v4));
+}
+
+/* A usable WAN endpoint: real port, globally routable IPv4 or IPv6. */
+static int is_public_wan_sock(const n2n_sock_t * s)
+{
+    if (!s || s->port == 0) return 0;
+    if (s->family == AF_INET) return ipv4_is_global_unicast(s->addr.v4);
+    if (s->family == AF_INET6) return ipv6_is_global_unicast(s->addr.v6);
     return 0;
+}
+
+static int is_public_wan4_sock(const n2n_sock_t * s)
+{
+    return (s && s->family == AF_INET && s->port != 0 &&
+            ipv4_is_global_unicast(s->addr.v4));
+}
+
+static int is_public_wan6_sock(const n2n_sock_t * s)
+{
+    return (s && s->family == AF_INET6 && s->port != 0 &&
+            ipv6_is_global_unicast(s->addr.v6));
+}
+
+/* Exact prefix match against a local interface mask (mask is host-order). */
+static int ipv4_in_subnet(uint32_t peer_netorder, uint32_t local_netorder, uint32_t mask_host)
+{
+    uint32_t p = ntohl(peer_netorder);
+    uint32_t l = ntohl(local_netorder);
+    return (mask_host != 0) && ((p & mask_host) == (l & mask_host));
 }
 
 /** Dynamically find best local IP that matches peer's subnet by enumerating all interfaces.
  *  Returns 1 and fills best_ip if found, 0 if not found. */
 static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock, n2n_sock_t * best_ip) {
-    if (!peer_lan_sock || peer_lan_sock->family != AF_INET || !best_ip)
+    uint32_t peer_ip;
+    int i;
+
+    if (!peer_lan_sock || !is_private_lan_sock(peer_lan_sock) || !best_ip)
         return 0;
-    
-    /* Check primary local_sock first */
-    if (eee->local_sock_ena && same_subnet(&eee->local_sock, peer_lan_sock)) {
-        *best_ip = eee->local_sock;
-        return 1;
-    }
-    
-    /* Dynamically enumerate all interfaces to find matching subnet */
-#ifdef _WIN32
-    /* Windows: use GetAdaptersAddresses */
-    ULONG buflen = 15000;
-    IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
-    if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
-        IP_ADAPTER_ADDRESSES *pCurrAddresses = pAddresses;
-        while (pCurrAddresses) {
-            IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurrAddresses->FirstUnicastAddress;
-            while (pUnicast) {
-                if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
-                    struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
-                    uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ((addr_ip >> 24) == 10) ||
-                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                                     ((addr_ip >> 16) == (192 << 8 | 168));
-                    if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
-                        /* Skip if same as local_sock (already checked) */
-                        if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
-                            pUnicast = pUnicast->Next;
-                            continue;
-                        }
-                        /* Check if this IP matches peer's subnet */
-                        n2n_sock_t candidate;
-                        candidate.family = AF_INET;
-                        memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
-                        if (same_subnet(&candidate, peer_lan_sock)) {
-                            *best_ip = candidate;
-                            free(pAddresses);
-                            return 1;
-                        }
-                    }
-                }
-                pUnicast = pUnicast->Next;
-            }
-            pCurrAddresses = pCurrAddresses->Next;
+    memcpy(&peer_ip, peer_lan_sock->addr.v4, IPV4_SIZE);
+
+    for (i = 0; i < eee->local_socks_count; i++) {
+        uint32_t local_ip;
+        if (eee->local_socks[i].family != AF_INET)
+            continue;
+        memcpy(&local_ip, eee->local_socks[i].addr.v4, IPV4_SIZE);
+        if (ipv4_in_subnet(peer_ip, local_ip, eee->local_socks_mask[i])) {
+            *best_ip = eee->local_socks[i];
+            return 1;
         }
-        free(pAddresses);
     }
-#else
-    /* Linux/Unix: use getifaddrs */
-    struct ifaddrs *ifaddr, *ifa;
-    if (getifaddrs(&ifaddr) == 0) {
-        for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-            struct sockaddr_in *pAddr;
-            uint32_t addr_ip;
-            int is_private;
-            
-            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
-                continue;
-            /* Skip loopback and n2n interface */
-            if (ifa->ifa_flags & IFF_LOOPBACK)
-                continue;
-            if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0)
-                continue;
-            /* Skip interfaces without broadcast (point-to-point, VPN) */
-            if (!(ifa->ifa_flags & IFF_BROADCAST))
-                continue;
-            
-            pAddr = (struct sockaddr_in *)ifa->ifa_addr;
-            addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ((addr_ip >> 24) == 10) ||
-                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                         ((addr_ip >> 16) == (192 << 8 | 168));
-            if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
-                /* Skip if same as local_sock (already checked) */
-                if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
-                    continue;
-                /* Check if this IP matches peer's subnet */
-                n2n_sock_t candidate;
-                candidate.family = AF_INET;
-                memcpy(candidate.addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
-                if (same_subnet(&candidate, peer_lan_sock)) {
-                    *best_ip = candidate;
-                    freeifaddrs(ifaddr);
-                    return 1;
-                }
-            }
-        }
-        freeifaddrs(ifaddr);
-    }
-#endif
-    
-    return 0;  /* No matching IP found */
+    return 0;
 }
 
 
@@ -1150,134 +1127,165 @@ static void send_register( n2n_edge_t * eee,
 }
 
 
-/** Automatically detect LAN IP address for same-NAT direct connect.
- *  Uses connect()+getsockname() to find the exit IP towards supernode.
- *  Only uses the result if it's a private IP address. */
+/** Automatically detect local LAN IPv4 interfaces for same-NAT direct connect.
+ *  Collects all RFC1918 interfaces together with their real netmasks (used for
+ *  exact subnet matching) and refreshes them periodically. */
 static void set_localip( n2n_edge_t * eee )
 {
+    static int warned_no_lan = 0;
     n2n_sock_str_t sockbuf;
-    eee->local_sock_ena = 0;
+    n2n_sock_t old_local;
+    int old_ena = eee->local_sock_ena;
+    int i, n = 0;
+    uint16_t local_port = 0;
+
+    old_local = eee->local_sock;
+    eee->last_localip_check = n2n_now();
 
     struct sockaddr_in sa2;
     socklen_t sa2_len = sizeof(sa2);
-    if (getsockname(eee->udp_sock, (struct sockaddr*)&sa2, &sa2_len) < 0) return;
-    uint16_t local_port = ntohs(sa2.sin_port);
+    if (eee->udp_sock == -1 || getsockname(eee->udp_sock, (struct sockaddr*)&sa2, &sa2_len) < 0 || sa2.sin_family != AF_INET)
+        return;
+    local_port = ntohs(sa2.sin_port);
+    if (local_port == 0)
+        return;
 
-    struct sockaddr_in sa, sa_sn;
-    socklen_t sa_len = sizeof(sa);
-#ifdef _WIN32
-    SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd == INVALID_SOCKET) return;
-#else
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return;
-#endif
-    fill_sockaddr((struct sockaddr*)&sa_sn, sizeof(sa_sn), &eee->supernode);
-    if (connect(fd, (struct sockaddr*)&sa_sn, sizeof(sa_sn)) == 0 &&
-        getsockname(fd, (struct sockaddr*)&sa, &sa_len) == 0 &&
-        sa.sin_family == AF_INET && sa.sin_addr.s_addr != 0)
-    {
-        uint32_t ip = ntohl(sa.sin_addr.s_addr);
-        int is_private = ((ip >> 24) == 10) ||
-                         ((ip & 0xFFF00000) == 0xAC100000) ||
-                         ((ip >> 16) == (192 << 8 | 168));
-        if (is_private && ip != ntohl(eee->device.ip_addr)) {
-            eee->local_sock.family = AF_INET;
-            eee->local_sock.port   = local_port;
-            memcpy(eee->local_sock.addr.v4, &sa.sin_addr.s_addr, IPV4_SIZE);
-            eee->local_sock_ena = 1;
-        }
-    }
-    closesocket(fd);
-
-    if (eee->local_sock_ena)
-        traceEvent(TRACE_NORMAL, "Local lan socket: %s",
-                   sock_to_cstr(sockbuf, &eee->local_sock));
-    else
-        traceEvent(TRACE_WARNING, "set_localip: no private lan address found");
-    
-    /* Collect additional local IPs for multi-homed hosts */
     eee->local_socks_count = 0;
-    
+    memset(eee->local_socks, 0, sizeof(eee->local_socks));
+    memset(eee->local_socks_mask, 0, sizeof(eee->local_socks_mask));
+    eee->local_sock_ena = 0;
+    memset(&eee->local_sock, 0, sizeof(eee->local_sock));
+
 #ifdef _WIN32
-    /* Windows: use GetAdaptersAddresses */
-    ULONG buflen = 15000;
-    IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
-    if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
-        IP_ADAPTER_ADDRESSES *pCurrAddresses = pAddresses;
-        while (pCurrAddresses && eee->local_socks_count < 3) {
-            IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurrAddresses->FirstUnicastAddress;
-            while (pUnicast && eee->local_socks_count < 3) {
-                if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
-                    struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
-                    uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ((addr_ip >> 24) == 10) ||
-                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                                     ((addr_ip >> 16) == (192 << 8 | 168));
-                    if (!is_private || addr_ip == ntohl(eee->device.ip_addr)) {
+    {
+        ULONG buflen = 15000;
+        IP_ADAPTER_ADDRESSES *pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(buflen);
+        if (pAddresses && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, pAddresses, &buflen) == NO_ERROR) {
+            IP_ADAPTER_ADDRESSES *pCurr = pAddresses;
+            while (pCurr && n < 3) {
+                if (pCurr->IfType != IF_TYPE_SOFTWARE_LOOPBACK && pCurr->OperStatus == IfOperStatusUp) {
+                    IP_ADAPTER_UNICAST_ADDRESS *pUnicast = pCurr->FirstUnicastAddress;
+                    while (pUnicast && n < 3) {
+                        if (pUnicast->Address.lpSockaddr && pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
+                            struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
+                            uint32_t ip_net = pAddr->sin_addr.s_addr;
+                            uint8_t *b = (uint8_t*)&ip_net;
+                            if (ipv4_is_rfc1918(b) && ip_net != eee->device.ip_addr) {
+                                int prefix = (int)pUnicast->OnLinkPrefixLength;
+                                uint32_t mask = (prefix <= 0) ? 0u : ((prefix >= 32) ? 0xFFFFFFFFu : (~0u << (32 - prefix)));
+                                if (mask != 0) {
+                                    eee->local_socks[n].family = AF_INET;
+                                    eee->local_socks[n].port = local_port;
+                                    memcpy(eee->local_socks[n].addr.v4, b, IPV4_SIZE);
+                                    eee->local_socks_mask[n] = mask;
+                                    n++;
+                                }
+                            }
+                        }
                         pUnicast = pUnicast->Next;
-                        continue;
                     }
-                    /* Skip if same as local_sock */
-                    if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
-                        pUnicast = pUnicast->Next;
-                        continue;
-                    }
-                    eee->local_socks[eee->local_socks_count].family = AF_INET;
-                    eee->local_socks[eee->local_socks_count].port = local_port;
-                    memcpy(eee->local_socks[eee->local_socks_count].addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
-                    eee->local_socks_count++;
-                    traceEvent(TRACE_INFO, "Additional local IP: %s",
-                               sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
                 }
-                pUnicast = pUnicast->Next;
+                pCurr = pCurr->Next;
             }
-            pCurrAddresses = pCurrAddresses->Next;
+            free(pAddresses);
         }
-        free(pAddresses);
     }
 #else
-    /* Linux/Unix: use getifaddrs */
-    struct ifaddrs *ifaddr, *ifa;
-    if (getifaddrs(&ifaddr) == 0) {
-        for (ifa = ifaddr; ifa != NULL && eee->local_socks_count < 3; ifa = ifa->ifa_next) {
-            struct sockaddr_in *pAddr;
-            uint32_t addr_ip;
-            int is_private;
-            
-            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
-                continue;
-            /* Skip loopback and n2n interface */
-            if (ifa->ifa_flags & IFF_LOOPBACK)
-                continue;
-            if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0)
-                continue;
-            /* Skip interfaces without broadcast (point-to-point, VPN) */
-            if (!(ifa->ifa_flags & IFF_BROADCAST))
-                continue;
-            
-            pAddr = (struct sockaddr_in *)ifa->ifa_addr;
-            addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ((addr_ip >> 24) == 10) ||
-                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
-                         ((addr_ip >> 16) == (192 << 8 | 168));
-            if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
-                /* Skip if same as local_sock */
-                if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
+    {
+        struct ifaddrs *ifaddr, *ifa;
+        if (getifaddrs(&ifaddr) == 0) {
+            for (ifa = ifaddr; ifa != NULL && n < 3; ifa = ifa->ifa_next) {
+                struct sockaddr_in *pAddr;
+                uint32_t ip_net, mask = 0;
+                uint8_t *b;
+
+                if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
                     continue;
-                eee->local_socks[eee->local_socks_count].family = AF_INET;
-                eee->local_socks[eee->local_socks_count].port = local_port;
-                memcpy(eee->local_socks[eee->local_socks_count].addr.v4, &pAddr->sin_addr.s_addr, IPV4_SIZE);
-                eee->local_socks_count++;
-                traceEvent(TRACE_INFO, "Additional local IP: %s",
-                           sock_to_cstr(sockbuf, &eee->local_socks[eee->local_socks_count-1]));
+                if (ifa->ifa_flags & IFF_LOOPBACK)
+                    continue;
+                if (!(ifa->ifa_flags & IFF_UP))
+                    continue;
+                if (strncmp(ifa->ifa_name, "n2n", 3) == 0 || strncmp(ifa->ifa_name, "tun", 3) == 0 || strncmp(ifa->ifa_name, "tap", 3) == 0)
+                    continue;
+                if (!(ifa->ifa_flags & IFF_BROADCAST))
+                    continue;
+                pAddr = (struct sockaddr_in *)ifa->ifa_addr;
+                ip_net = pAddr->sin_addr.s_addr;
+                b = (uint8_t*)&ip_net;
+                if (!ipv4_is_rfc1918(b) || ip_net == eee->device.ip_addr)
+                    continue;
+                if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET)
+                    mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+                if (mask == 0)
+                    continue;
+                eee->local_socks[n].family = AF_INET;
+                eee->local_socks[n].port = local_port;
+                memcpy(eee->local_socks[n].addr.v4, b, IPV4_SIZE);
+                eee->local_socks_mask[n] = mask;
+                n++;
             }
+            freeifaddrs(ifaddr);
         }
-        freeifaddrs(ifaddr);
     }
 #endif
-    if (eee->local_socks_count > 0)
-        traceEvent(TRACE_NORMAL, "Found %d additional local IP(s)", eee->local_socks_count);
+    eee->local_socks_count = n;
+
+    if (n > 0) {
+        int primary = 0;
+        /* Prefer the interface that routes to the supernode (when it is IPv4). */
+#ifdef _WIN32
+        SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
+        int fd_ok = (fd != INVALID_SOCKET);
+#else
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        int fd_ok = (fd >= 0);
+#endif
+        if (fd_ok && eee->supernode.family == AF_INET) {
+            struct sockaddr_in sa_sn, sa;
+            socklen_t sa_len = sizeof(sa);
+            memset(&sa_sn, 0, sizeof(sa_sn));
+            fill_sockaddr((struct sockaddr*)&sa_sn, sizeof(sa_sn), &eee->supernode);
+            if (connect(fd, (struct sockaddr*)&sa_sn, sizeof(sa_sn)) == 0 &&
+                getsockname(fd, (struct sockaddr*)&sa, &sa_len) == 0 && sa.sin_family == AF_INET) {
+                for (i = 0; i < n; i++) {
+                    if (memcmp(eee->local_socks[i].addr.v4, &sa.sin_addr.s_addr, IPV4_SIZE) == 0) {
+                        primary = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (fd_ok)
+            closesocket(fd);
+
+        /* Keep the preferred interface at slot 0 (local_sock mirrors it). */
+        if (primary != 0) {
+            n2n_sock_t tmp = eee->local_socks[0];
+            uint32_t tm = eee->local_socks_mask[0];
+            eee->local_socks[0] = eee->local_socks[primary];
+            eee->local_socks_mask[0] = eee->local_socks_mask[primary];
+            eee->local_socks[primary] = tmp;
+            eee->local_socks_mask[primary] = tm;
+        }
+        eee->local_sock = eee->local_socks[0];
+        eee->local_sock_ena = 1;
+    }
+
+    if (eee->local_sock_ena) {
+        warned_no_lan = 0;
+        if (!old_ena || sock_equal(&old_local, &eee->local_sock) != 0) {
+            traceEvent(TRACE_NORMAL, "Local lan socket: %s", sock_to_cstr(sockbuf, &eee->local_sock));
+            for (i = 1; i < eee->local_socks_count; i++) {
+                traceEvent(TRACE_INFO, "Additional local IP: %s", sock_to_cstr(sockbuf, &eee->local_socks[i]));
+            }
+            /* LAN endpoint changed: re-register so the supernode refreshes it. */
+            if (old_ena)
+                eee->last_register_req = 0;
+        }
+    } else if (!warned_no_lan) {
+        warned_no_lan = 1;
+        traceEvent(TRACE_WARNING, "set_localip: no private lan address found");
+    }
 }
 
 /** Send a QUERY_PEER packet to supernode asking for target's address. */
@@ -1669,12 +1677,16 @@ static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
     if ( peer->punch_failed ) return;           /* already gave up */
     if ( peer->punch_start_time != 0 ) return;  /* already in progress */
 
+    /* LAN-first: keep WAN punch on hold while the LAN phase is still running. */
+    if ( peer->lan_punch_start != 0 && !peer->lan_punch_done &&
+         (n2n_now() - peer->lan_punch_start) < 3 )
+        return;
+
     /* 5 rounds x 2s: punch, then re-register so the PUNCH handoff refreshes the address. */
-    int can_punch = ( peer->sock.family == AF_INET && eee->udp_sock != -1 ) ||
-                    ( peer->sock6.family == AF_INET6 &&
-                      !is_empty_ip_address(&peer->sock6) &&
+    int can_punch = ( is_public_wan4_sock(&peer->sock) && eee->udp_sock != -1 ) ||
+                    ( is_public_wan6_sock(&peer->sock6) &&
                       eee->own_ipv6.family == AF_INET6 );
-    if ( !can_punch ) return;   /* no usable route to punch */
+    if ( !can_punch ) return;   /* no usable WAN route to punch */
 
     peer->punch_start_time = n2n_now();
     peer->punch_round = 0;
@@ -1695,8 +1707,8 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
     MACSTR_TMP(mac_tmp);
     while ( scan ) {
         /* LAN punch phase: retransmit REGISTER to LAN address */
-        if ( scan->num_sockets == 2 && !scan->lan_punch_done &&
-             scan->lan_punch_start != 0 )
+        if ( !scan->lan_punch_done && scan->lan_punch_start != 0 &&
+             is_private_lan_sock(&scan->sockets[1]) )
         {
             time_t lan_elapsed = now - scan->lan_punch_start;
             
@@ -1718,7 +1730,10 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 scan->lan_punch_done = 1;
                 traceEvent(TRACE_INFO, "LAN punch timeout for %s - trying WAN",
                            macaddr_str(mac_tmp, scan->mac_addr));
-                send_register(eee, &scan->sockets[0]);
+                if (is_public_wan4_sock(&scan->sockets[0]))
+                    send_register(eee, &scan->sockets[0]);
+                else if (is_public_wan6_sock(&scan->sock6))
+                    send_register(eee, &scan->sock6);
                 send_register(eee, &(eee->supernode));
                 start_punch(eee, scan);
             }
@@ -2104,24 +2119,44 @@ void try_send_register( n2n_edge_t * eee,
                         const n2n_mac_t mac,
                         const n2n_sock_t * peer )
 {
-    struct peer_info * scan = find_peer_by_mac( eee->pending_peers, mac );
+    struct peer_info * scan;
+    macstr_t mac_buf;
+    n2n_sock_str_t sockbuf;
+    int peer_lan, peer_wan;
+
+    if ( !peer ) return;
+    peer_lan = is_private_lan_sock( peer );
+    peer_wan = is_public_wan_sock( peer );
+    if ( !peer_lan && !peer_wan ) {
+        traceEvent(TRACE_DEBUG, "try_send_register: ignore invalid endpoint %s for %s",
+                   sock_to_cstr(sockbuf, peer), macaddr_str(mac_buf, mac));
+        return;
+    }
+
+    scan = find_peer_by_mac( eee->pending_peers, mac );
 
     if ( NULL == scan ) {
-        macstr_t mac_buf;
-        n2n_sock_str_t sockbuf;
-
         scan = (struct peer_info*) calloc( 1, sizeof( struct peer_info ) );
         if (!scan) return;
 
         memcpy(scan->mac_addr, mac, N2N_MAC_SIZE);
-        
-        /* Store address in correct slot based on family - don't clear the other */
-        if (peer->family == AF_INET6) {
-            scan->sock6 = *peer;
-        } else {
+
+        /* 按地址类型放入对应槽位，公网/私网互不覆盖 */
+        if ( peer_lan ) {
             scan->sock = *peer;
+            scan->sockets[1] = *peer;
+            scan->num_sockets = 2;
+            scan->p2p_is_lan = 1;
+        } else {
+            if (peer->family == AF_INET6) {
+                scan->sock6 = *peer;
+            } else {
+                scan->sock = *peer;
+            }
+            scan->sockets[0] = *peer;
+            scan->num_sockets = 1;
         }
-        
+
         scan->last_seen = n2n_now();
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
@@ -2139,28 +2174,35 @@ void try_send_register( n2n_edge_t * eee,
             send_register(eee, peer);
         }
 
-        /* Start parallel hole-punch if different public IP */
-        start_punch(eee, scan);
+        /* LAN 直连目标不启动 WAN 打洞；只有公网目标才打洞 */
+        if ( peer_wan ) start_punch(eee, scan);
 
     } else {
-        /* Already pending: update address based on family - preserve other family */
-        n2n_sock_t *target_sock = (peer->family == AF_INET6) ? &scan->sock6 : &scan->sock;
-        
-        if ( sock_equal(target_sock, peer) != 0 ) {
-            *target_sock = *peer;
-            scan->num_sockets = 1;
-            scan->sockets[0] = *peer;
-            scan->punch_start_time = 0;
-            scan->punch_failed = 0;
-            scan->punch_retry_count = 0;
-            scan->punch_reset_time = 0;
-            scan->lan_punch_start = 0;
-            scan->lan_punch_done = 0;
+        if ( peer_lan ) {
+            /* 更新 LAN 候选，不覆盖已有公网槽位 */
+            scan->sockets[1] = *peer;
+            scan->num_sockets = 2;
+            scan->p2p_is_lan = 1;
+            if ( !is_public_wan_sock(&scan->sock) && !is_public_wan_sock(&scan->sock6) )
+                scan->sock = *peer;
             send_register(eee, peer);
-            send_register(eee, &(eee->supernode));
-            start_punch(eee, scan);
-        } else if ( scan->punch_start_time == 0 && !scan->punch_failed ) {
-            start_punch(eee, scan);
+        } else {
+            n2n_sock_t *target_sock = (peer->family == AF_INET6) ? &scan->sock6 : &scan->sock;
+
+            if ( sock_equal(target_sock, peer) != 0 ) {
+                *target_sock = *peer;
+                scan->sockets[0] = *peer;
+                scan->num_sockets = is_private_lan_sock(&scan->sockets[1]) ? 2 : 1;
+                scan->punch_start_time = 0;
+                scan->punch_failed = 0;
+                scan->punch_retry_count = 0;
+                scan->punch_reset_time = 0;
+                send_register(eee, peer);
+                send_register(eee, &(eee->supernode));
+                start_punch(eee, scan);
+            } else if ( scan->punch_start_time == 0 && !scan->punch_failed ) {
+                start_punch(eee, scan);
+            }
         }
     }
 }
@@ -2173,85 +2215,71 @@ void try_send_register_lan( n2n_edge_t * eee,
                         const n2n_sock_t * peer,
                         const n2n_sock_t * local_sock )
 {
-    struct peer_info * scan = find_peer_by_mac( eee->pending_peers, mac );
+    struct peer_info * scan;
     n2n_sock_t found_ip;
     n2n_sock_t best_local_sock;
     n2n_sock_str_t sockbuf;
+    MACSTR_TMP(mac_tmp);
     int found = 0;
-    
-    /* Dynamically find best local IP that matches peer's subnet */
-    if (find_best_local_ip(eee, local_sock, &found_ip)) {
-        /* Found a better IP, prepare it with correct port */
-        best_local_sock.family = found_ip.family;
-        memcpy(best_local_sock.addr.v4, found_ip.addr.v4, IPV4_SIZE);
-        best_local_sock.port = eee->local_sock.port;  /* Use our own port */
-        found = 1;
-        traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
-                   sock_to_cstr(sockbuf, &best_local_sock));
+
+    if ( !peer || !is_public_wan_sock(peer) || !local_sock || !is_private_lan_sock(local_sock) ) {
+        /* 任一端点类型不合法时不进入 LAN 阶段，按公网逻辑兜底 */
+        if ( peer ) try_send_register(eee, from_supernode, mac, peer);
+        return;
     }
 
+    if ( eee->local_sock_ena && find_best_local_ip(eee, local_sock, &found_ip) ) {
+        best_local_sock = found_ip;
+        best_local_sock.port = eee->local_sock.port;
+        if ( is_private_lan_sock(&best_local_sock) ) {
+            found = 1;
+            traceEvent(TRACE_INFO, "Found better local IP %s for peer's subnet",
+                       sock_to_cstr(sockbuf, &best_local_sock));
+        }
+    }
+
+    scan = find_peer_by_mac( eee->pending_peers, mac );
     if ( NULL == scan ) {
         scan = (struct peer_info*) calloc( 1, sizeof( struct peer_info ) );
         if (!scan) return;
-
         memcpy(scan->mac_addr, mac, N2N_MAC_SIZE);
-        /* Store address in correct slot based on family */
-        if (peer->family == AF_INET6) {
-            scan->sock6 = *peer;
-        } else {
-            scan->sock = *peer;
-        }
-        scan->num_sockets  = 2;
-        scan->sockets[0]   = *peer;
-        scan->sockets[1]   = *local_sock;
-        scan->last_seen    = n2n_now();
-        scan->lan_punch_start = n2n_now();
-        scan->lan_punch_done  = 0;
-        
-        /* Save temp_local_sock for LAN punch retransmissions */
-        if (found) {
-            scan->temp_local_sock = best_local_sock;
-            scan->temp_local_sock_valid = 1;
-        } else {
-            scan->temp_local_sock_valid = 0;
-        }
-
+        scan->last_seen = n2n_now();
         peer_list_add( &(eee->pending_peers), scan );
-    } else {
-        /* Update address in correct slot based on family */
-        if (peer->family == AF_INET6) {
-            scan->sock6 = *peer;
-        } else {
-            scan->sock = *peer;
-        }
-        scan->num_sockets = 2;
-        scan->sockets[0]  = *peer;
-        scan->sockets[1]  = *local_sock;
-        scan->lan_punch_start = n2n_now();
-        scan->lan_punch_done  = 0;
-        scan->punch_start_time = 0;
-        scan->punch_failed = 0;
-        
-        /* Save temp_local_sock for LAN punch retransmissions */
-        if (found) {
-            scan->temp_local_sock = best_local_sock;
-            scan->temp_local_sock_valid = 1;
-        } else {
-            scan->temp_local_sock_valid = 0;
-        }
     }
 
-    /* Send REGISTER to peer's LAN address, using best local IP if found */
-    if (found) {
+    if ( peer->family == AF_INET6 ) {
+        scan->sock6 = *peer;
+    } else {
+        scan->sock = *peer;
+    }
+    scan->sockets[0] = *peer;
+    scan->sockets[1] = *local_sock;
+    scan->num_sockets = 2;
+    scan->p2p_is_lan = 1;
+    scan->lan_punch_start = n2n_now();
+    scan->lan_punch_done = 0;
+    scan->punch_start_time = 0;
+    scan->punch_failed = 0;
+    scan->punch_retry_count = 0;
+    scan->punch_reset_time = 0;
+    scan->last_seen = n2n_now();
+
+    /* 保存动态选出的本机源地址用于 LAN 重传 */
+    if ( found ) {
+        scan->temp_local_sock = best_local_sock;
+        scan->temp_local_sock_valid = 1;
+    } else {
+        scan->temp_local_sock_valid = 0;
+    }
+
+    /* 发送 REGISTER 到对端 LAN 真实端口（不覆盖端口） */
+    if ( found ) {
         send_register_with_local(eee, local_sock, &best_local_sock);
     } else {
         send_register(eee, local_sock);
     }
-    
-    {
-        MACSTR_TMP(mac_tmp);
-        traceEvent(TRACE_INFO, "LAN punch started for %s", macaddr_str(mac_tmp, mac));
-    }
+
+    traceEvent(TRACE_INFO, "LAN punch started for %s", macaddr_str(mac_tmp, mac));
 }
 
 /* Move the peer from the pending_peers list to the known_peers lists.
@@ -2285,6 +2313,12 @@ void set_peer_operational( n2n_edge_t * eee,
     }
 
     if ( scan ) {
+        if ( !is_private_lan_sock(peer) && !is_public_wan_sock(peer) ) {
+            traceEvent(TRACE_DEBUG, "set_peer_operational: ignore invalid peer endpoint %s",
+                       sock_to_cstr(sockbuf, peer));
+            return;
+        }
+
         /* Remove scan from pending_peers. */
         if ( prev ) {
             prev->next = scan->next;
@@ -2295,6 +2329,19 @@ void set_peer_operational( n2n_edge_t * eee,
         /* Add scan to known_peers. */
         scan->next = eee->known_peers;
         eee->known_peers = scan;
+
+        /* 活动路径按真实来源判定（LAN 私网来源即 LAN 直连），并保留其它候选地址 */
+        if ( is_private_lan_sock(peer) ) {
+            scan->p2p_is_lan = 1;
+            scan->sockets[1] = *peer;
+            scan->num_sockets = 2;
+        } else {
+            scan->p2p_is_lan = 0;
+            if (peer->family == AF_INET) {
+                scan->sockets[0] = *peer;
+                scan->num_sockets = is_private_lan_sock(&scan->sockets[1]) ? 2 : 1;
+            }
+        }
 
         /* Store address: each peer uses ONLY ONE protocol stack (first successful wins) */
         if (peer->family == AF_INET6) {
@@ -2355,14 +2402,40 @@ void set_peer_operational( n2n_edge_t * eee,
         /* Peer not in pending_peers - check if already in known_peers (late REGISTER_ACK) */
         scan = find_peer_by_mac(eee->known_peers, mac);
         if (scan) {
-            /* Peer already operational. Check if we should upgrade to IPv4 (more reliable) */
+            /* Peer already operational. Prefer a verified LAN source over WAN/v6. */
             int current_is_ipv6 = (scan->sock6.family == AF_INET6 && scan->sock.family == 0);
             int new_is_ipv4 = (peer->family == AF_INET);
+
+            if (is_private_lan_sock(peer) && !is_private_lan_sock(&scan->sock)) {
+                if (is_public_wan4_sock(&scan->sock))
+                    scan->sockets[0] = scan->sock;
+                scan->sock = *peer;
+                memset(&scan->sock6, 0, sizeof(n2n_sock_t));
+                scan->sockets[1] = *peer;
+                scan->num_sockets = 2;
+                scan->p2p_is_lan = 1;
+                scan->last_seen = n2n_now();
+                scan->direct_seen = n2n_now();
+                traceEvent( TRACE_NORMAL, "P2P switched to LAN for %s at %s",
+                            PEER_ID(mac_buf, scan), sock_to_cstr(sockbuf, peer) );
+                send_register( eee, peer );
+                return;
+            }
             
-            if (current_is_ipv6 && new_is_ipv4) {
+            if (current_is_ipv6 && new_is_ipv4 &&
+                (is_private_lan_sock(peer) || is_public_wan_sock(peer))) {
                 /* Upgrade from IPv6 to IPv4 (better NAT traversal) */
                 scan->sock = *peer;
                 memset(&scan->sock6, 0, sizeof(n2n_sock_t));  /* Clear IPv6 completely */
+                if ( is_private_lan_sock(peer) ) {
+                    scan->p2p_is_lan = 1;
+                    scan->sockets[1] = *peer;
+                    scan->num_sockets = 2;
+                } else {
+                    scan->p2p_is_lan = 0;
+                    scan->sockets[0] = *peer;
+                    scan->num_sockets = is_private_lan_sock(&scan->sockets[1]) ? 2 : 1;
+                }
                 scan->last_seen = n2n_now();
                 
                 traceEvent( TRACE_NORMAL, "P2P upgraded to IPv4 for %s at %s (was IPv6)",
@@ -2475,6 +2548,18 @@ static void update_peer_address(n2n_edge_t * eee,
     int incoming_is_ipv4 = (peer->family == AF_INET);
     
     if (active_is_ipv4 != incoming_is_ipv4) {
+        /* LAN 私网直连来源可以切换到 IPv4 LAN 路径（优于 IPv6 WAN） */
+        if ( 0 == from_supernode && is_private_lan_sock(peer) ) {
+            traceEvent( TRACE_INFO, "Peer switched to LAN direct %s at %s",
+                        macaddr_str( mac_buf, scan->mac_addr ), sock_to_cstr(sockbuf2, peer) );
+            scan->sock = *peer;
+            memset(&scan->sock6, 0, sizeof(n2n_sock_t));
+            scan->p2p_is_lan = 1;
+            scan->sockets[1] = *peer;
+            scan->num_sockets = 2;
+            scan->last_seen = when;
+            return;
+        }
         /* Different protocol family than the established connection (relayed or
          * address changed): ignore to maintain single-channel policy. */
         traceEvent(TRACE_DEBUG, "Ignoring %s packet from %s (peer uses %s)",
@@ -2490,12 +2575,40 @@ static void update_peer_address(n2n_edge_t * eee,
     {
         if ( 0 == from_supernode )
         {
-            /* Peer address changed but P2P is established: update in-place, no re-punch. */
-            traceEvent( TRACE_INFO, "Peer addr updated %s: %s -> %s",
-                        macaddr_str( mac_buf, scan->mac_addr ),
-                        sock_to_cstr(sockbuf1, active_sock),
-                        sock_to_cstr(sockbuf2, peer) );
-            *active_sock = *peer;
+            /* 只接受合法的直连来源：公网地址或局域网私网地址；
+             * 私网来源按 LAN 路径处理并保留公网候选，避免公网槽被私网覆盖。 */
+            if ( is_private_lan_sock(peer) ) {
+                scan->sockets[1] = *peer;
+                scan->num_sockets = 2;
+                if ( active_is_ipv4 && is_public_wan4_sock(active_sock) )
+                    scan->sockets[0] = *active_sock;
+                traceEvent( TRACE_INFO, "Peer LAN addr updated %s: %s -> %s",
+                            macaddr_str( mac_buf, scan->mac_addr ),
+                            sock_to_cstr(sockbuf1, active_sock),
+                            sock_to_cstr(sockbuf2, peer) );
+                *active_sock = *peer;
+                scan->p2p_is_lan = 1;
+            } else if ( is_public_wan_sock(peer) ) {
+                if ( active_is_ipv4 && is_private_lan_sock(active_sock) ) {
+                    /* 当前活动路径是 LAN：只刷新 WAN 候选，不降级 */
+                    scan->sockets[0] = *peer;
+                    scan->num_sockets = 2;
+                } else {
+                    if ( active_is_ipv4 ) {
+                        scan->sockets[0] = *peer;
+                        scan->num_sockets = is_private_lan_sock(&scan->sockets[1]) ? 2 : 1;
+                    }
+                    traceEvent( TRACE_INFO, "Peer addr updated %s: %s -> %s",
+                                macaddr_str( mac_buf, scan->mac_addr ),
+                                sock_to_cstr(sockbuf1, active_sock),
+                                sock_to_cstr(sockbuf2, peer) );
+                    *active_sock = *peer;
+                    scan->p2p_is_lan = 0;
+                }
+            } else {
+                traceEvent( TRACE_DEBUG, "update_peer_address: ignore invalid source %s for %s",
+                            sock_to_cstr(sockbuf2, peer), macaddr_str(mac_buf, scan->mac_addr) );
+            }
         }
         else
         {
@@ -3836,14 +3949,23 @@ static int handle_PACKET( n2n_edge_t * eee,
                     struct peer_info *p = (struct peer_info *)calloc(1, sizeof(struct peer_info));
                     if (p) {
                         memcpy(p->mac_addr, pkt->srcMac, N2N_MAC_SIZE);
-                        if (orig_sender->family == AF_INET6) {
-                            p->sock6 = *orig_sender;
-                            p->sock = *orig_sender;
+                        if (is_private_lan_sock(orig_sender)) {
+                            p->sockets[1] = *orig_sender;
+                            p->sockets[0].family = 0;
+                            p->num_sockets = 2;
+                            p->p2p_is_lan = 1;
+                        } else if (is_public_wan_sock(orig_sender)) {
+                            if (orig_sender->family == AF_INET6)
+                                p->sock6 = *orig_sender;
+                            else
+                                p->sock = *orig_sender;
+                            p->sockets[0] = *orig_sender;
+                            p->num_sockets = 1;
                         } else {
-                            p->sock = *orig_sender;
+                            /* 无效来源（如 SN 地址）不写入对端地址槽 */
+                            p->sockets[0].family = 0;
+                            p->num_sockets = 0;
                         }
-                        p->sockets[0] = *orig_sender;
-                        p->num_sockets = 1;
                         peer_list_add(&eee->pending_peers, p);
                         /* Metadata-only first contact: relayed broadcasts are not
                          * communication. Backdate last_seen outside the punch
@@ -3874,17 +3996,38 @@ static int handle_PACKET( n2n_edge_t * eee,
                     } else {
                         scan->last_seen = now;
                     }
+                } else if (is_private_lan_sock(orig_sender) && !is_private_lan_sock(&scan->sock)) {
+                    /* 直连 LAN 包到来：切到 LAN 路径并保留公网候选 */
+                    if (is_public_wan4_sock(&scan->sock))
+                        scan->sockets[0] = scan->sock;
+                    scan->sock = *orig_sender;
+                    memset(&scan->sock6, 0, sizeof(n2n_sock_t));
+                    scan->sockets[1] = *orig_sender;
+                    scan->num_sockets = 2;
+                    scan->p2p_is_lan = 1;
+                    scan->last_seen = now;
+                    send_register(eee, orig_sender);
                 } else {
                     scan->last_seen = now;
                 }
             } else {
                 if (scan->direct_seen == 0 && !is_empty_ip_address(&pkt->sock)) {
-                    n2n_sock_t *active_sock = (scan->sock.family == AF_INET) ? &scan->sock : &scan->sock6;
-                    if (sock_equal(active_sock, &pkt->sock) != 0) {
-                        macstr_t mb;
-                        traceEvent(TRACE_INFO, "Peer %s addr from SN, updating",
-                                   macaddr_str(mb, pkt->srcMac));
-                        *active_sock = pkt->sock;
+                    if (is_private_lan_sock(&pkt->sock)) {
+                        /* SN 提供的私网地址只作为 LAN 候选，不写入 WAN/活动槽 */
+                        scan->sockets[1] = pkt->sock;
+                        scan->num_sockets = 2;
+                    } else if (is_public_wan_sock(&pkt->sock)) {
+                        n2n_sock_t *active_sock = (scan->sock.family == AF_INET) ? &scan->sock : &scan->sock6;
+                        if (sock_equal(active_sock, &pkt->sock) != 0) {
+                            macstr_t mb;
+                            traceEvent(TRACE_INFO, "Peer %s addr from SN, updating",
+                                       macaddr_str(mb, pkt->srcMac));
+                            *active_sock = pkt->sock;
+                            if (pkt->sock.family == AF_INET) {
+                                scan->sockets[0] = pkt->sock;
+                                scan->num_sockets = is_private_lan_sock(&scan->sockets[1]) ? 2 : 1;
+                            }
+                        }
                     }
                 }
                 /* Only frames addressed to us count: relayed startup broadcasts must
@@ -4581,30 +4724,26 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                const n2n_sock_t * ipv6_candidate )
 {
     int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family != 0 && lan_sock->port != 0 &&
+                    is_private_lan_sock(lan_sock) &&
+                    is_public_wan4_sock(pub_sock) &&
                     eee->my_public_sock.family == AF_INET &&
-                    pub_sock->family == AF_INET &&
                     memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
     pending->p2p_is_lan = same_lan ? 1 : 0;
 
     if (same_lan) {
-        n2n_sock_t lan = *lan_sock;
         n2n_sock_str_t lanbuf;
-        lan.port = pub_sock->port;
+        /* 保留对端本地端口，绝不拿公网映射端口覆盖 */
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
-                   sock_to_cstr(lanbuf, &lan));
-        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
+                   sock_to_cstr(lanbuf, lan_sock));
+        try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, lan_sock);
     } else {
-        try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
-            n2n_sock_t lan = pending->sockets[1];
-            lan.port = pending->sockets[0].port;
-            send_register(eee, &lan);
-        }
+        /* 非同公网出口不走 LAN 阶段，只按公网地址尝试 */
+        if ( is_public_wan_sock(&pending->sock) || is_private_lan_sock(&pending->sock) )
+            try_send_register(eee, 1, pending->mac_addr, &pending->sock);
     }
 
     /* Reported IPv6 as a parallel candidate only (never replaces LAN/IPv4). */
-    if (ipv6_candidate && ipv6_candidate->family == AF_INET6 && eee->udp_sock6 != -1)
+    if (ipv6_candidate && is_public_wan6_sock(ipv6_candidate) && eee->udp_sock6 != -1)
         try_send_register(eee, 1, pending->mac_addr, ipv6_candidate);
 }
 
@@ -4630,6 +4769,7 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->lan_punch_done = 0;
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
     pending->num_sockets = 1;
+    memset(&pending->sockets[1], 0, sizeof(pending->sockets[1]));
 
     if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
          eee->sn_ipv6_support )
@@ -4973,12 +5113,20 @@ process_n2n_packet:
 
             decode_REGISTER( &reg, &cmn, udp_buf, &rem, &idx );
 
-            if ( reg.sock.family &&
+            n2n_sock_t reg_lan;
+            int reg_lan_valid;
+            n2n_sock_t *ack_dst = &sender;
+            memset(&reg_lan, 0, sizeof(reg_lan));
+            reg_lan_valid = is_private_lan_sock(&reg.sock);
+            if (reg_lan_valid)
+                reg_lan = reg.sock;
+            /* 同公网出口的 hairpin 包：对端实际可从其 LAN 地址直达，ACK 也发回 LAN */
+            if ( reg_lan_valid && !from_supernode &&
                  eee->my_public_sock.family == AF_INET &&
                  sender.family == AF_INET &&
                  memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
             {
-                orig_sender = &(reg.sock);
+                ack_dst = &reg_lan;
             }
 
             traceEvent(TRACE_INFO, "Rx REGISTER src=%s dst=%s from peer %s (%s)",
@@ -5022,33 +5170,64 @@ process_n2n_packet:
                 }
                 struct peer_info *scan = find_peer_by_mac(eee->known_peers, reg.srcMac);
                 if (NULL == scan) {
-                    if ( reg.sock.family != 0 && reg.sock.port != 0 &&
-                         eee->local_sock_ena &&
-                         eee->my_public_sock.family == AF_INET &&
-                         sender.family == AF_INET &&
-                         memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
-                    {
-                        n2n_sock_t lan_sock = reg.sock;
-                        lan_sock.port = orig_sender->port;
+                    if (from_supernode) {
+                        /* 经 SN 转发的 REGISTER 不拿 SN 源地址当对端地址 */
+                        struct peer_info *ps = find_peer_by_mac(eee->pending_peers, reg.srcMac);
+                        if (ps && reg_lan_valid) {
+                            ps->sockets[1] = reg_lan;
+                            ps->num_sockets = 2;
+                        }
+                    } else if (reg_lan_valid && is_public_wan4_sock(&sender) &&
+                               eee->my_public_sock.family == AF_INET &&
+                               memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0) {
                         traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s - trying LAN direct",
-                                   sock_to_cstr(sockbuf1, &lan_sock));
-                        try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &lan_sock);
-                    } else {
-                        try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
+                                   sock_to_cstr(sockbuf1, &reg_lan));
+                        try_send_register_lan(eee, 0, reg.srcMac, &sender, &reg_lan);
+                    } else if (is_public_wan_sock(&sender) || is_private_lan_sock(&sender)) {
+                        try_send_register(eee, 0, reg.srcMac, &sender);
                     }
                 } else {
                     int peer_uses_ipv4 = (scan->sock.family == AF_INET);
-                    int register_is_ipv4 = (orig_sender->family == AF_INET);
-                    if ((peer_uses_ipv4 && register_is_ipv4) || (!peer_uses_ipv4 && !register_is_ipv4)) {
-                        n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
-                        if (sock_equal(expected_sock, orig_sender) != 0) {
-                            *expected_sock = *orig_sender;
-                            scan->sockets[0] = *orig_sender;
-                            scan->last_seen = n2n_now();
-                            send_register(eee, orig_sender);
-                        } else {
-                            scan->last_seen = n2n_now();
+                    if (from_supernode) {
+                        /* 中继 REGISTER 绝不覆盖 WAN 槽，只记录合法 LAN 候选 */
+                        if (reg_lan_valid) {
+                            scan->sockets[1] = reg_lan;
+                            scan->num_sockets = 2;
                         }
+                        scan->last_seen = n2n_now();
+                    } else if (is_private_lan_sock(&sender)) {
+                        /* 直连 LAN 来源：写入 LAN 槽，不覆盖已有公网槽位 */
+                        scan->sockets[1] = sender;
+                        scan->num_sockets = 2;
+                        scan->p2p_is_lan = 1;
+                        if (!is_public_wan_sock(&scan->sock) && !is_public_wan_sock(&scan->sock6))
+                            scan->sock = sender;
+                        scan->last_seen = n2n_now();
+                        send_register(eee, &sender);
+                    } else if (is_public_wan_sock(&sender)) {
+                        int register_is_ipv4 = (sender.family == AF_INET);
+                        if ((peer_uses_ipv4 && register_is_ipv4) || (!peer_uses_ipv4 && !register_is_ipv4)) {
+                            n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
+                            if (sock_equal(expected_sock, &sender) != 0) {
+                                if (!is_private_lan_sock(expected_sock)) {
+                                    *expected_sock = sender;
+                                    if (sender.family == AF_INET) {
+                                        scan->sockets[0] = sender;
+                                        scan->num_sockets = is_private_lan_sock(&scan->sockets[1]) ? 2 : 1;
+                                    }
+                                } else if (sender.family == AF_INET) {
+                                    /* 活动路径是 LAN：只刷新 WAN 候选 */
+                                    scan->sockets[0] = sender;
+                                    scan->num_sockets = 2;
+                                }
+                                scan->last_seen = n2n_now();
+                                send_register(eee, &sender);
+                            } else {
+                                scan->last_seen = n2n_now();
+                            }
+                        }
+                    } else {
+                        scan->last_seen = n2n_now();
                     }
                     /* Update version/os_name from REGISTER */
                     if (reg.version[0] != '\0') {
@@ -5064,7 +5243,7 @@ process_n2n_packet:
                 PEERS_UNLOCK(eee);
             }
 
-            send_register_ack(eee, orig_sender, &reg);
+            send_register_ack(eee, ack_dst, &reg);
         }
         else if(msg_type == MSG_TYPE_REGISTER_ACK)
         {
@@ -5121,24 +5300,42 @@ process_n2n_packet:
 
             send_probe_ack(eee, probe.srcMac, &sender);
 
-            /* The PROBE came from the peer's real public address — learn it so REGISTERs go direct. */
+            /* 只有合法公网/私网直连来源才更新对端状态 */
             PEERS_LOCK(eee);
+            int probe_src_lan = !from_supernode && is_private_lan_sock(&sender);
+            int probe_src_wan = !from_supernode && is_public_wan_sock(&sender);
             struct peer_info *known = find_peer_by_mac(eee->known_peers, probe.srcMac);
             if ( NULL == known ) {
                 struct peer_info *pscan = find_peer_by_mac(eee->pending_peers, probe.srcMac);
-                if ( NULL == pscan ) {
+                if ( !probe_src_lan && !probe_src_wan ) {
+                    /* 忽略来自非直连来源（SN/中继）的地址 */
+                } else if ( NULL == pscan ) {
                     try_send_register(eee, 0, probe.srcMac, &sender);
                 } else {
-                    if (sender.family == AF_INET6) {
-                        pscan->sock6 = sender;
-                    } else {
-                        pscan->sock = sender;
+                    if ( probe_src_lan ) {
+                        pscan->sockets[1] = sender;
+                        pscan->num_sockets = 2;
+                        pscan->p2p_is_lan = 1;
+                        if ( !is_public_wan_sock(&pscan->sock) && !is_public_wan_sock(&pscan->sock6) )
+                            pscan->sock = sender;
+                    } else if ( !is_private_lan_sock(&pscan->sock) ) {
+                        if (sender.family == AF_INET6) {
+                            pscan->sock6 = sender;
+                        } else {
+                            pscan->sock = sender;
+                            pscan->sockets[0] = sender;
+                        }
+                    } else if (sender.family == AF_INET) {
+                        pscan->sockets[0] = sender;
                     }
+                    pscan->last_seen = now;
                     send_register(eee, &sender);
                 }
             } else {
                 known->last_seen = now;
                 known->direct_seen = now;
+                if ( probe_src_lan || probe_src_wan )
+                    update_peer_address(eee, 0, probe.srcMac, &sender, now);
             }
             PEERS_UNLOCK(eee);
         }
@@ -5161,9 +5358,17 @@ process_n2n_packet:
             }
             struct peer_info * scan = find_peer_by_mac(eee->pending_peers, ack.dstMac);
             if ( scan && !scan->punch_failed ) {
-                n2n_sock_t *target_addr = (ack.observed_addr.family == AF_INET6) ? &scan->sock6 : &scan->sock;
-                if (target_addr->family != 0) {
-                    send_register(eee, target_addr);
+                /* 用对端候选地址选目标，绝不用 ack.observed_addr（那是自己的地址）的地址族 */
+                n2n_sock_t *targets[2];
+                int nt = 0, i;
+                if (is_public_wan4_sock(&scan->sockets[0])) targets[nt++] = &scan->sockets[0];
+                else if (is_private_lan_sock(&scan->sock)) targets[nt++] = &scan->sock;
+                else if (is_private_lan_sock(&scan->sockets[1])) targets[nt++] = &scan->sockets[1];
+                else if (is_public_wan_sock(&scan->sock)) targets[nt++] = &scan->sock;
+                if (is_public_wan6_sock(&scan->sock6) && nt < 2) targets[nt++] = &scan->sock6;
+                for (i = 0; i < nt; i++)
+                    send_register(eee, targets[i]);
+                if (nt > 0) {
                     send_register(eee, &(eee->supernode));
                     traceEvent(TRACE_INFO, "PROBE_ACK: REGISTER sent to %s",
                                macaddr_str(mac_buf1, ack.dstMac));
@@ -5177,11 +5382,56 @@ process_n2n_packet:
             decode_PEER_INFO(&pi, &cmn, udp_buf, &rem, &idx);
 
             int do_punch = (pi.aflags & N2N_AFLAGS_PUNCH_REQUEST) != 0;
+            n2n_sock_t pi_wan4, pi_wan6, pi_lan4;
+            int has_wan4 = 0, has_wan6 = 0, has_lan4 = 0;
+
+            /* 按地址内容分类，不再盲信槽位下标：公网仅进 WAN 槽，私网仅进 LAN 槽 */
+            memset(&pi_wan4, 0, sizeof(pi_wan4));
+            memset(&pi_wan6, 0, sizeof(pi_wan6));
+            memset(&pi_lan4, 0, sizeof(pi_lan4));
+            if (is_public_wan4_sock(&pi.sockets[0])) {
+                pi_wan4 = pi.sockets[0]; has_wan4 = 1;
+            } else if (is_public_wan6_sock(&pi.sockets[0])) {
+                pi_wan6 = pi.sockets[0]; has_wan6 = 1;
+            } else if (is_private_lan_sock(&pi.sockets[0])) {
+                pi_lan4 = pi.sockets[0]; has_lan4 = 1;
+            }
+            if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) && is_private_lan_sock(&pi.sockets[1])) {
+                pi_lan4 = pi.sockets[1]; has_lan4 = 1;
+            }
+            if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && is_public_wan6_sock(&pi.sock6)) {
+                pi_wan6 = pi.sock6; has_wan6 = 1;
+            }
+            memset(&pi.sockets[0], 0, sizeof(pi.sockets[0]));
+            memset(&pi.sockets[1], 0, sizeof(pi.sockets[1]));
+            memset(&pi.sock6, 0, sizeof(pi.sock6));
+            if (has_wan4) {
+                pi.sockets[0] = pi_wan4;
+            } else if (has_wan6) {
+                pi.sockets[0] = pi_wan6;
+            }
+            if (has_lan4) {
+                pi.sockets[1] = pi_lan4;
+                pi.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
+            } else {
+                pi.aflags &= (uint16_t)~N2N_AFLAGS_LOCAL_SOCKET;
+            }
+            if (has_wan6) {
+                pi.sock6 = pi_wan6;
+                pi.aflags |= N2N_AFLAGS_IPV6_SOCKET;
+            } else {
+                pi.aflags &= (uint16_t)~N2N_AFLAGS_IPV6_SOCKET;
+            }
+            /* 不再做 SAME_LAN_AS_SN 的地址替换：对端局域网地址保持真实值 */
+            pi.aflags &= (uint16_t)~N2N_AFLAGS_SAME_LAN_AS_SN;
 
             /* Relay advertisement: our own MAC => we are the designated relay (enable
              * forwarding); another MAC => remember it and register to it as a client.
              * The SN alone decides eligibility. */
             if (pi.aflags & N2N_AFLAGS_RELAY) {
+                /* 只接受可全局路由的公网 IPv4 作为中继地址 */
+                if (!is_public_wan4_sock(&pi.sockets[0]))
+                    return 1;
                 /* WS mode is UDP-less, so a UDP relay is unusable: ignore relay assignments entirely. */
                 if (eee->use_ws) return 1;
                 if (memcmp(pi.mac, eee->device.mac_addr, N2N_MAC_SIZE) == 0) {
@@ -5223,20 +5473,6 @@ process_n2n_packet:
                            do_punch ? " [PUNCH]" : "");
             }
 
-            /* If peer is in same LAN as supernode, replace its private IP
-             * with supernode's public IP (keeping peer's port). */
-            if ((pi.aflags & N2N_AFLAGS_SAME_LAN_AS_SN) && eee->supernode.family != 0) {
-                if (pi.sockets[0].family == AF_INET) {
-                    if (eee->supernode.family == AF_INET) {
-                        memcpy(pi.sockets[0].addr.v4, eee->supernode.addr.v4, IPV4_SIZE);
-                    } else if (eee->supernode_alt.family == AF_INET) {
-                        memcpy(pi.sockets[0].addr.v4, eee->supernode_alt.addr.v4, IPV4_SIZE);
-                    }
-                    traceEvent(TRACE_INFO, "SAME_LAN_AS_SN: replaced IPv4 with SN IP %s",
-                               sock_to_cstr(sockbuf1, &pi.sockets[0]));
-                }
-            }
-
             PEERS_LOCK(eee);
             struct peer_info *known = find_peer_by_mac(eee->known_peers, pi.mac);
             struct peer_info *pending = find_peer_by_mac(eee->pending_peers, pi.mac);
@@ -5261,15 +5497,20 @@ process_n2n_packet:
                         PEERS_UNLOCK(eee);
                         return 1;
                     }
+                    int known_active_lan = is_private_lan_sock(&known->sock);
                     /* Only a same-family address difference counts as a change. */
                     if (pi.sockets[0].family == AF_INET) {
-                        if (known->sock.family == AF_INET &&
-                            sock_equal(&known->sock, &pi.sockets[0]) != 0) {
+                        if (known_active_lan) {
+                            /* 当前活动路径是 LAN：刷新 WAN 候选即可，不打断 LAN 直连 */
+                            if (sock_equal(&known->sockets[0], &pi.sockets[0]) != 0)
+                                known->sockets[0] = pi.sockets[0];
+                        } else if (known->sock.family == AF_INET &&
+                                   sock_equal(&known->sock, &pi.sockets[0]) != 0) {
                             addr_changed = 1;
                             eee->cached_dst_valid = 0;
                         }
                     }
-                    if (!addr_changed && pi.sock6.family == AF_INET6) {
+                    if (!addr_changed && !known_active_lan && pi.sock6.family == AF_INET6) {
                         if (known->sock6.family == AF_INET6 &&
                             sock_equal(&known->sock6, &pi.sock6) != 0) {
                             addr_changed = 1;
@@ -5278,10 +5519,13 @@ process_n2n_packet:
                     }
 
                     if (!addr_changed) {
-                        if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                            pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                        if (pi.sockets[0].family == AF_INET)
+                            known->sockets[0] = pi.sockets[0];
+                        if (is_private_lan_sock(&pi.sockets[1])) {
                             known->sockets[1] = pi.sockets[1];
                             known->num_sockets = 2;
+                        } else if (!is_private_lan_sock(&known->sockets[1])) {
+                            known->num_sockets = (known->sockets[0].family != 0) ? 1 : 0;
                         }
                         if ((pi.aflags & N2N_AFLAGS_IPV6_SOCKET) && pi.sock6.family == AF_INET6)
                             known->sock6 = pi.sock6;
@@ -5316,10 +5560,14 @@ process_n2n_packet:
                     if (!addr_changed) {
                         /* Peer already in pending: detect a change against its current address too. */
                         if (pi.sockets[0].family == AF_INET) {
-                            if (pending->sock.family != AF_INET ||
-                                sock_equal(&pending->sock, &pi.sockets[0]) != 0) {
-                                addr_changed = 1;
-                                eee->cached_dst_valid = 0;
+                            int active_lan = is_private_lan_sock(&pending->sock);
+                            n2n_sock_t *cmp = active_lan ? &pending->sockets[0] : &pending->sock;
+                            if (cmp->family != AF_INET ||
+                                sock_equal(cmp, &pi.sockets[0]) != 0) {
+                                if (!active_lan) {
+                                    addr_changed = 1;
+                                    eee->cached_dst_valid = 0;
+                                }
                             }
                         }
                         if (!addr_changed && pi.sock6.family == AF_INET6) {
@@ -5331,11 +5579,11 @@ process_n2n_packet:
                         }
                     }
                     if (pi.sockets[0].family == AF_INET) {
-                        pending->sock = pi.sockets[0];
                         pending->sockets[0] = pi.sockets[0];
+                        if (!is_private_lan_sock(&pending->sock))
+                            pending->sock = pi.sockets[0];
                     }
-                    if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                        pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                    if (is_private_lan_sock(&pi.sockets[1])) {
                         pending->sockets[1] = pi.sockets[1];
                         pending->num_sockets = 2;
                     }
@@ -5352,6 +5600,11 @@ process_n2n_packet:
                     if (addr_changed && was_communicating)
                         restart_punch_for_peer(eee, pending, pi.aflags,
                                                &pi.sockets[0], &pi.sockets[1]);
+                    else if (!eee->use_ws && pending->lan_punch_start == 0 &&
+                             is_private_lan_sock(&pending->sockets[1]) &&
+                             is_public_wan4_sock(&pending->sockets[0]))
+                        try_peer_lan_ipv4(eee, pi.aflags, &pi.sockets[0],
+                                          &pi.sockets[1], pending, NULL);
                     PEERS_UNLOCK(eee);
                     if (eee->enable_gaming_mode && pi.assigned_ip != 0)
                         send_gaming_arp_probe(eee, pi.assigned_ip);
@@ -5360,11 +5613,13 @@ process_n2n_packet:
                 pending = calloc(1, sizeof(struct peer_info));
                 if (!pending) { PEERS_UNLOCK(eee); return 1; }
                 memcpy(pending->mac_addr, pi.mac, N2N_MAC_SIZE);
-                pending->sock = pi.sockets[0];
+                if (pi.sockets[0].family == AF_INET6)
+                    pending->sock6 = pi.sockets[0];
+                else if (pi.sockets[0].family == AF_INET)
+                    pending->sock = pi.sockets[0];
                 pending->sockets[0] = pi.sockets[0];
-                pending->num_sockets = 1;
-                if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+                pending->num_sockets = (pi.sockets[0].family != 0) ? 1 : 0;
+                if (is_private_lan_sock(&pi.sockets[1])) {
                     pending->sockets[1] = pi.sockets[1];
                     pending->num_sockets = 2;
                 }
@@ -5377,6 +5632,11 @@ process_n2n_packet:
                 peer_list_add(&eee->pending_peers, pending);
                 /* Backdate last_seen: PEER_INFO is SN metadata and must not trip the purge. */
                 pending->last_seen = n2n_now() - PUNCH_ACTIVE_WINDOW - 1;
+                /* 发现对端时如果已有 LAN 候选且同公网 IP，立即尝试 LAN 直连 */
+                if (!eee->use_ws && is_private_lan_sock(&pending->sockets[1]) &&
+                    is_public_wan4_sock(&pending->sockets[0]))
+                    try_peer_lan_ipv4(eee, pi.aflags, &pi.sockets[0],
+                                      &pi.sockets[1], pending, NULL);
                 PEERS_UNLOCK(eee);
                 if (eee->enable_gaming_mode && pi.assigned_ip != 0)
                     send_gaming_arp_probe(eee, pi.assigned_ip);
@@ -5417,10 +5677,10 @@ process_n2n_packet:
             n2n_sock_t prev_sock6 = pending->sock6;
 
             if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
-            else pending->sock = pi.sockets[0];
-            pending->sockets[0] = pi.sockets[0];
-            if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
+            else if (pi.sockets[0].family == AF_INET) pending->sock = pi.sockets[0];
+            if (pi.sockets[0].family != 0)
+                pending->sockets[0] = pi.sockets[0];
+            if (is_private_lan_sock(&pi.sockets[1])) {
                 pending->sockets[1] = pi.sockets[1];
                 pending->num_sockets = 2;
             } else {
@@ -7851,6 +8111,9 @@ static int run_loop(n2n_edge_t * eee )
 
         /* Finished processing select data. */
 
+        if (nowTime - eee->last_localip_check >= 30) {
+            set_localip(eee);
+        }
         update_supernode_reg(eee, nowTime);
         PEERS_LOCK(eee);
         /* WS mode disables P2P hole-punching, forces relay via supernode */

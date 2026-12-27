@@ -603,7 +603,9 @@ struct n2n_edge
     int                 local_sock_ena;
 
     n2n_sock_t          local_socks[3];
+    uint32_t            local_socks_mask[3]; /* host-order netmask per local_socks entry */
     int                 local_socks_count;
+    time_t              last_localip_check;
 
     /* UPnP/NAT-PMP */
     uint16_t            upnp_mapped_port;
