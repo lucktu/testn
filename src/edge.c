@@ -3119,6 +3119,40 @@ static void nat_autorecover( n2n_edge_t * eee )
     send_register_super( eee, &(eee->supernode), 1, 0, NULL );
     eee->sn_wait = 1;
     eee->last_register_req = now;
+
+    /* The rebind above changed our source port, so every direct peer still holds
+     * the old one and sees the link as dead until its keepalive gives up and a
+     * QUERY round-trip recovers it - by which time the punch budget may already
+     * be spent (Giving up). Push a REGISTER to each known peer right away: it
+     * carries our new source address, the peer updates its entry and answers
+     * with its own REGISTER, so the link survives the rebuild instead of being
+     * torn down. */
+    {
+        struct peer_info * p;
+        int sent = 0;
+
+        PEERS_LOCK( eee );
+        for ( p = eee->known_peers; p; p = p->next )
+        {
+            if ( p->sock.family == AF_INET && eee->udp_sock != -1 )
+            {
+                send_register( eee, &p->sock );
+                sent++;
+            }
+            if ( p->sock6.family == AF_INET6 && !is_empty_ip_address( &p->sock6 ) &&
+                 eee->udp_sock6 != -1 )
+            {
+                send_register( eee, &p->sock6 );
+                sent++;
+            }
+        }
+        PEERS_UNLOCK( eee );
+
+        if ( sent )
+            traceEvent(TRACE_WARNING,
+                       "NAT autorecover: REGISTER sent to %d direct address(es) to keep P2P links",
+                       sent);
+    }
 }
 
 /* Any peer still punching, or holding a scheduled retry (the gap after a
