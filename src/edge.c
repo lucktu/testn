@@ -4586,10 +4586,12 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
 {
     int lan_ok = ((aflags & N2N_AFLAGS_LOCAL_SOCKET) != 0) && valid_lan_sock(lan_sock);
     int pub_private = (pub_sock->family == AF_INET && ipv4_is_nonpublic(pub_sock->addr.v4));
-    int same_lan = lan_ok && !pub_private &&
-                   eee->my_public_sock.family == AF_INET &&
-                   pub_sock->family == AF_INET &&
-                   memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
+    if (pub_sock->family != AF_INET) {
+        pending->p2p_is_lan = 0;
+        if (ipv6_candidate && ipv6_candidate->family == AF_INET6 && eee->udp_sock6 != -1)
+            try_send_register(eee, 1, pending->mac_addr, ipv6_candidate);
+        return;
+    }
     pending->p2p_is_lan = 0;
 
     if (pub_private) {
@@ -4598,16 +4600,14 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
         if (lan_ok)
             send_register(eee, lan_sock);
-    } else if (same_lan) {
+    } else if (lan_ok) {
         n2n_sock_str_t lanbuf;
         pending->p2p_is_lan = 1;
-        traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
+        traceEvent(TRACE_INFO, "Trying LAN direct: %s",
                    sock_to_cstr(lanbuf, lan_sock));
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, lan_sock);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (lan_ok)
-            send_register(eee, lan_sock);
     }
 
     /* Reported IPv6 as a parallel candidate only (never replaces LAN/IPv4). */
@@ -4624,6 +4624,7 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
                                     const n2n_sock_t * pub_sock,
                                     const n2n_sock_t * lan_sock )
 {
+    const n2n_sock_t * ipv6_candidate = NULL;
     if ( eee->use_ws )
         return;
 
@@ -4638,22 +4639,9 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
     pending->num_sockets = 1;
 
-    if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 &&
-         eee->sn_ipv6_support )
-    {
-        /* Dual-stack supernode: sock6 came from a real IPv6 registration. */
-        try_send_register( eee, 1, pending->mac_addr, &pending->sock6 );
-    }
-    else if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 )
-    {
-        /* IPv4-only supernode: sock6 is edge-reported; IPv6 stays a parallel candidate only. */
-        try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, &pending->sock6 );
-    }
-    else
-    {
-        /* No IPv6 candidate: unchanged LAN/IPv4 direct flow. */
-        try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, NULL );
-    }
+    if ( pending->sock6.family == AF_INET6 && eee->udp_sock6 != -1 )
+        ipv6_candidate = &pending->sock6;
+    try_peer_lan_ipv4( eee, aflags, pub_sock, lan_sock, pending, ipv6_candidate );
 }
 
 /* Send a gratuitous ARP probe to a peer's assigned IP (gaming mode). */
@@ -5410,6 +5398,13 @@ process_n2n_packet:
              * the punch; a same-address per-round handoff must not. */
             n2n_sock_t prev_sock  = pending->sock;
             n2n_sock_t prev_sock6 = pending->sock6;
+            n2n_sock_t prev_lan;
+            int had_lan = 0;
+            memset(&prev_lan, 0, sizeof(prev_lan));
+            if (pending->num_sockets > 1) {
+                prev_lan = pending->sockets[1];
+                had_lan = 1;
+            }
 
             if (pi.sockets[0].family == AF_INET6) pending->sock6 = pi.sockets[0];
             else pending->sock = pi.sockets[0];
@@ -5437,6 +5432,10 @@ process_n2n_packet:
                   sock_equal( &prev_sock,  &pending->sock  ) != 0 ) ||
                 ( prev_sock6.family != pending->sock6.family ||
                   sock_equal( &prev_sock6, &pending->sock6 ) != 0 );
+            int now_has_lan = (pending->num_sockets > 1);
+            int lan_changed = (had_lan != now_has_lan) ||
+                              (now_has_lan &&
+                               sock_equal(&prev_lan, &pending->sockets[1]) != 0);
 
             /* Same-address handoff must NOT restart the punch: that would
              * re-arm rounds endlessly (direct link / QUERY-PUNCH loop / retry chain). */
@@ -5444,7 +5443,7 @@ process_n2n_packet:
                                  ( n2n_now() - pending->direct_seen ) < PUNCH_DIRECT_ALIVE_SECS );
             int punch_running = ( pending->punch_start_time != 0 ||
                                   pending->lan_punch_start != 0 );
-            if ( addr_changed ||
+            if ( addr_changed || lan_changed ||
                  ( !punch_running && !direct_alive ) )
             {
                 restart_punch_for_peer( eee, pending, pi.aflags,
