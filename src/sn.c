@@ -1778,8 +1778,7 @@ static int update_edge( n2n_sn_t * sss,
                     scan->num_sockets = 0;
                     if (scan->sock.family == AF_INET) {
                         scan->sockets[scan->num_sockets++] = scan->sock;
-                    }
-                    if (scan->sock6.family == AF_INET6) {
+                    } else if (scan->sock6.family == AF_INET6) {
                         scan->sockets[scan->num_sockets++] = scan->sock6;
                     }
                     sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
@@ -1792,8 +1791,7 @@ static int update_edge( n2n_sn_t * sss,
                 scan->num_sockets = 0;
                 if (scan->sock.family == AF_INET) {
                     scan->sockets[scan->num_sockets++] = scan->sock;
-                }
-                if (scan->sock6.family == AF_INET6) {
+                } else if (scan->sock6.family == AF_INET6) {
                     scan->sockets[scan->num_sockets++] = scan->sock6;
                 }
                 sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
@@ -2842,8 +2840,7 @@ static void push_nat_to_community( n2n_sn_t *sss,
     else if (changed->sock6.family == AF_INET6)
         pi.sockets[0] = changed->sock6;
     if (changed->num_sockets > 1 &&
-        changed->sockets[1].family != 0 &&
-        changed->sockets[1].port != 0)
+        sn_lan_sock_valid(&changed->sockets[1], NULL))
     {
         pi.aflags = N2N_AFLAGS_LOCAL_SOCKET;
         pi.sockets[1] = changed->sockets[1];
@@ -3178,8 +3175,8 @@ static void sn_send_punch_info( n2n_sn_t * sss, const n2n_community_t community,
     memset(&pi, 0, sizeof(pi));
     memcpy( pi.mac, other->mac_addr, N2N_MAC_SIZE );
     pi.aflags = N2N_AFLAGS_PUNCH_REQUEST;
-    if (other->num_sockets > 1 && other->sockets[1].family != 0 &&
-        other->sockets[1].port != 0)
+    if (other->num_sockets > 1 &&
+        sn_lan_sock_valid(&other->sockets[1], NULL))
         pi.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
     /* Always put IPv4 in sockets[0] if available, so both addresses are carried */
     if (other->sock.family == AF_INET)
@@ -3955,8 +3952,7 @@ static int process_udp( n2n_sn_t * sss,
             memcpy( pi.mac, query.targetMac, N2N_MAC_SIZE );
             pi.aflags = N2N_AFLAGS_PUNCH_REQUEST;
             if (target->num_sockets > 1 &&
-                target->sockets[1].family != 0 &&
-                target->sockets[1].port != 0)
+                sn_lan_sock_valid(&target->sockets[1], NULL))
                 pi.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
             /* Always put IPv4 in sockets[0] if available, so both addresses are carried */
             if (target->sock.family == AF_INET)
@@ -4012,8 +4008,7 @@ static int process_udp( n2n_sn_t * sss,
                 memcpy( pi2.mac, query.srcMac, N2N_MAC_SIZE );
                 pi2.aflags = N2N_AFLAGS_PUNCH_REQUEST;
                 if (requester->num_sockets > 1 &&
-                    requester->sockets[1].family != 0 &&
-                    requester->sockets[1].port != 0)
+                    sn_lan_sock_valid(&requester->sockets[1], NULL))
                     pi2.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
                 /* Always put IPv4 in sockets[0] if available */
                 if (requester->sock.family == AF_INET)
@@ -4565,8 +4560,7 @@ static int process_udp( n2n_sn_t * sss,
                     else if (p->sock6.family == AF_INET6)
                         pi.sockets[0] = p->sock6;
                     if (p->num_sockets > 1 &&
-                        p->sockets[1].family != 0 &&
-                        p->sockets[1].port != 0)
+                        sn_lan_sock_valid(&p->sockets[1], NULL))
                     {
                         pi.aflags = N2N_AFLAGS_LOCAL_SOCKET;
                         pi.sockets[1] = p->sockets[1];

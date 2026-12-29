@@ -4593,20 +4593,17 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
     pending->p2p_is_lan = 0;
 
     if (pub_private) {
-        /* The "public" endpoint is a private address (peer sits in the
-         * supernode's LAN): only try it when it is on one of our subnets. */
         n2n_sock_t best_ip;
-        if (find_best_local_ip(eee, pub_sock, &best_ip)) {
-            pending->p2p_is_lan = 1;
-            try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        }
+        pending->p2p_is_lan = find_best_local_ip(eee, pub_sock, &best_ip) ? 1 : 0;
+        try_send_register(eee, 1, pending->mac_addr, &pending->sock);
+        if (lan_ok)
+            send_register(eee, lan_sock);
     } else if (same_lan) {
         n2n_sock_str_t lanbuf;
         pending->p2p_is_lan = 1;
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
                    sock_to_cstr(lanbuf, lan_sock));
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, lan_sock);
-        send_register(eee, pub_sock);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
         if (lan_ok)
@@ -5033,7 +5030,6 @@ process_n2n_packet:
                         traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s - trying LAN direct",
                                    sock_to_cstr(sockbuf1, &reg.sock));
                         try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &reg.sock);
-                        send_register(eee, orig_sender);
                     } else {
                         try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
                     }
