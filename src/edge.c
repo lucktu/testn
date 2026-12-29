@@ -1633,6 +1633,12 @@ static void send_probe_ack( n2n_edge_t * eee,
 }
 
 static int is_empty_ip_address( const n2n_sock_t * sock );
+static int valid_lan_sock( const n2n_sock_t *s );
+void try_send_register_lan( n2n_edge_t * eee,
+                            uint8_t from_supernode,
+                            const n2n_mac_t mac,
+                            const n2n_sock_t * peer,
+                            const n2n_sock_t * local_sock );
 
 /** Start hole-punch for a peer: send PROBE directly, record punch start time */
 static void start_punch( n2n_edge_t * eee, struct peer_info * peer )
@@ -1694,7 +1700,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
             time_t lan_elapsed = now - scan->lan_punch_start;
 
             /* Retransmit REGISTER every 1s for first 3s */
-            if ( lan_elapsed < 3 && (now - scan->last_seen) >= 1 )
+            if ( lan_elapsed < 3 && (now - scan->last_lan_sent) >= 1 )
             {
                 /* Use temp_local_sock if valid (dynamically selected best IP) */
                 if (scan->temp_local_sock_valid) {
@@ -1702,7 +1708,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 } else {
                     send_register(eee, &scan->sockets[1]);
                 }
-                scan->last_seen = now;
+                scan->last_lan_sent = now;
             }
 
             /* LAN punch timeout: fall back to WAN punch */
@@ -1817,6 +1823,10 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
                            PEER_ID(mac_tmp, scan),
                            scan->punch_retry_count);
+                if (scan->num_sockets >= 2 && valid_lan_sock(&scan->sockets[1])) {
+                    try_send_register_lan(eee, 1, scan->mac_addr,
+                                          &scan->sockets[0], &scan->sockets[1]);
+                }
                 start_punch(eee, scan);
             }
         }
@@ -2242,6 +2252,7 @@ void try_send_register_lan( n2n_edge_t * eee,
         scan->last_seen    = n2n_now();
         scan->lan_punch_start = n2n_now();
         scan->lan_punch_done  = 0;
+        scan->last_lan_sent   = scan->lan_punch_start;
         
         /* Save temp_local_sock for LAN punch retransmissions */
         if (found) {
@@ -2264,6 +2275,7 @@ void try_send_register_lan( n2n_edge_t * eee,
         scan->sockets[1]  = *local_sock;
         scan->lan_punch_start = n2n_now();
         scan->lan_punch_done  = 0;
+        scan->last_lan_sent   = scan->lan_punch_start;
         scan->punch_start_time = 0;
         scan->punch_failed = 0;
         scan->register_retry_count = 0;
@@ -3889,21 +3901,28 @@ static int handle_PACKET( n2n_edge_t * eee,
                     }
                 }
             } else if (!from_supernode && !from_relay) {
-                scan->direct_seen = now;
-                scan->last_probe_sent = 0;
-                scan->keepalive_fails = 0;
-                
                 int peer_uses_ipv4 = (scan->sock.family == AF_INET);
                 int peer_uses_ipv6 = (scan->sock6.family == AF_INET6);
                 int packet_is_ipv4 = (orig_sender->family == AF_INET);
-                
+
                 if ((peer_uses_ipv4 && packet_is_ipv4) || (peer_uses_ipv6 && !packet_is_ipv4)) {
                     n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
                     if (0 != sock_equal(expected_sock, orig_sender)) {
-                        update_peer_address(eee, from_supernode, pkt->srcMac, orig_sender, now);
-                        send_register(eee, orig_sender);
-                        send_register(eee, &(eee->supernode));
+                        if (valid_lan_sock(expected_sock) && !valid_lan_sock(orig_sender)) {
+                            /* Active LAN path must not be overwritten by a public-track packet. */
+                            scan->last_seen = now;
+                        } else {
+                            scan->direct_seen = now;
+                            scan->last_probe_sent = 0;
+                            scan->keepalive_fails = 0;
+                            update_peer_address(eee, from_supernode, pkt->srcMac, orig_sender, now);
+                            send_register(eee, orig_sender);
+                            send_register(eee, &(eee->supernode));
+                        }
                     } else {
+                        scan->direct_seen = now;
+                        scan->last_probe_sent = 0;
+                        scan->keepalive_fails = 0;
                         scan->last_seen = now;
                     }
                 } else {
@@ -4607,6 +4626,18 @@ static int valid_lan_sock(const n2n_sock_t *s)
            s->addr.v4[0] != 127 && ipv4_is_nonpublic(s->addr.v4);
 }
 
+static int active_addr_matches(const struct peer_info *p, const n2n_sock_t *s)
+{
+    if (!p || !s) return 0;
+    if (p->sock.family == AF_INET && s->family == AF_INET &&
+        sock_equal(&p->sock, s) == 0)
+        return 1;
+    if (p->sock6.family == AF_INET6 && s->family == AF_INET6 &&
+        sock_equal(&p->sock6, s) == 0)
+        return 1;
+    return 0;
+}
+
 /* Send a gratuitous ARP probe to a peer's assigned IP (gaming mode). */
 static void send_gaming_arp_probe (n2n_edge_t *eee, uint32_t assigned_ip)
 {
@@ -4990,10 +5021,18 @@ process_n2n_packet:
                     if ((peer_uses_ipv4 && register_is_ipv4) || (!peer_uses_ipv4 && !register_is_ipv4)) {
                         n2n_sock_t *expected_sock = peer_uses_ipv4 ? &scan->sock : &scan->sock6;
                         if (sock_equal(expected_sock, orig_sender) != 0) {
-                            *expected_sock = *orig_sender;
-                            scan->sockets[0] = *orig_sender;
-                            scan->last_seen = n2n_now();
-                            send_register(eee, orig_sender);
+                            if (scan->direct_seen != 0 &&
+                                valid_lan_sock(expected_sock) && !valid_lan_sock(orig_sender)) {
+                                /* Active LAN path must not be overwritten by a public-track REGISTER. */
+                                scan->last_seen = n2n_now();
+                            } else {
+                                *expected_sock = *orig_sender;
+                                if (!valid_lan_sock(orig_sender)) {
+                                    scan->sockets[0] = *orig_sender;
+                                }
+                                scan->last_seen = n2n_now();
+                                send_register(eee, orig_sender);
+                            }
                         } else {
                             scan->last_seen = n2n_now();
                         }
@@ -5087,6 +5126,10 @@ process_n2n_packet:
                 } else {
                     if (sender.family == AF_INET6) {
                         pscan->sock6 = sender;
+                    } else if (valid_lan_sock(&sender) && pscan->sock.family == AF_INET) {
+                        /* LAN PROBE: keep the public endpoint in sock; record LAN candidate separately. */
+                        pscan->sockets[1] = sender;
+                        pscan->num_sockets = 2;
                     } else {
                         pscan->sock = sender;
                     }
@@ -5094,7 +5137,8 @@ process_n2n_packet:
                 }
             } else {
                 known->last_seen = now;
-                known->direct_seen = now;
+                if (active_addr_matches(known, &sender))
+                    known->direct_seen = now;
             }
             PEERS_UNLOCK(eee);
         }
@@ -5111,9 +5155,11 @@ process_n2n_packet:
             struct peer_info *kp = find_peer_by_mac(eee->known_peers, ack.dstMac);
             if (kp) {
                 kp->last_seen = now;
-                kp->direct_seen = now;
-                kp->last_probe_sent = 0;
-                kp->keepalive_fails = 0;
+                if (active_addr_matches(kp, &sender)) {
+                    kp->direct_seen = now;
+                    kp->last_probe_sent = 0;
+                    kp->keepalive_fails = 0;
+                }
             }
             struct peer_info * scan = find_peer_by_mac(eee->pending_peers, ack.dstMac);
             if ( scan && !scan->punch_failed ) {
