@@ -5377,19 +5377,28 @@ process_n2n_packet:
             pending->register_retry_count = 0;
             pending->psp_logged = 0;
 
-            if (pending->num_sockets >= 2 &&
-                valid_lan_sock(&pending->sockets[1])) {
+            int lan_ok = (pending->num_sockets >= 2 &&
+                          valid_lan_sock(&pending->sockets[1]));
+            int same_lan = lan_ok &&
+                           pending->sock.family == AF_INET &&
+                           eee->my_public_sock.family == AF_INET &&
+                           memcmp(eee->my_public_sock.addr.v4,
+                                  pending->sock.addr.v4, IPV4_SIZE) == 0;
+            pending->p2p_is_lan = same_lan ? 1 : 0;
+
+            /* LAN track: independent of WAN, retried every 1s for 3s. */
+            if (lan_ok) {
                 n2n_sock_str_t lanbuf;
-                pending->p2p_is_lan = 1;
-                traceEvent(TRACE_INFO, "Trying LAN direct: %s",
+                traceEvent(TRACE_INFO, "LAN direct track: %s",
                            sock_to_cstr(lanbuf, &pending->sockets[1]));
                 try_send_register_lan(eee, 1, pi.mac,
                                       &pending->sockets[0], &pending->sockets[1]);
-            } else if (pending->sock.family == AF_INET) {
-                pending->p2p_is_lan = 0;
+            }
+
+            /* WAN/IPv6 track: starts immediately and runs in parallel with LAN. */
+            if (pending->sock.family == AF_INET) {
                 try_send_register(eee, 1, pi.mac, &pending->sock);
             } else if (pending->sock6.family == AF_INET6) {
-                pending->p2p_is_lan = 0;
                 try_send_register(eee, 1, pi.mac, &pending->sock6);
             }
 
