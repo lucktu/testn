@@ -272,12 +272,8 @@ struct peer_info {
     uint8_t             keepalive_fails;   /* consecutive keepalive failures */
     time_t              last_query_sent;   /* time last query_peer was sent, for rate-limiting */
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
-    uint8_t             punch_round;       /* legacy field (round flow replaced by 2371 probe/register retry flow) */
-    time_t              punch_round_time;  /* legacy field */
-    time_t              last_punch_probe;  /* time last hole-punch PROBE was sent */
-    uint8_t             register_retry_count; /* REGISTER retry attempts after PROBE_ACK */
-    time_t              last_register_sent;   /* time last REGISTER retry was sent */
-    uint8_t             psp_logged;        /* PsP log dedup flag */
+    uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
+    time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     uint8_t             last_p2p_log_mac[N2N_MAC_SIZE]; /* per-peer P2P log dedup key */
@@ -285,7 +281,6 @@ struct peer_info {
     n2n_sock_t          temp_local_sock;   /* dynamically selected best local IP for this peer */
     uint8_t             temp_local_sock_valid; /* 1 if temp_local_sock is valid */
     uint8_t             p2p_is_lan;        /* 1=LAN P2P, set by edge.c at REGISTER_SUPER_ACK */
-    uint8_t             wan_learned;       /* 1=sock reflects a direct-observed WAN mapping, not SN-reported */
     uint8_t             same_lan_as_sn;    /* 1 if edge is in same LAN as supernode */
     time_t              relay_adv_time;    /* sn: last time this edge was advertised as the relay (throttle) */
     time_t              sn_fwd_first;      /* sn: first time this edge's unicast data was relayed via SN (0=never); gates community-relay announcement */
@@ -398,6 +393,7 @@ extern char * sock_to_cstr( n2n_sock_str_t out,
                             const n2n_sock_t * sock );
 
 extern uint32_t ip4_prefixlen_to_netmask(uint8_t prefixlen);
+extern int ipv4_is_nonpublic(const uint8_t addr[IPV4_SIZE]);
 
 extern int sock_equal( const n2n_sock_t * a,
                        const n2n_sock_t * b );
@@ -608,9 +604,7 @@ struct n2n_edge
     int                 local_sock_ena;
 
     n2n_sock_t          local_socks[3];
-    uint32_t            local_socks_mask[3]; /* host-order netmask per local_socks entry */
     int                 local_socks_count;
-    time_t              last_localip_check;
 
     /* UPnP/NAT-PMP */
     uint16_t            upnp_mapped_port;
