@@ -1719,7 +1719,8 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                            macaddr_str(mac_tmp, scan->mac_addr));
                 send_register(eee, &scan->sockets[0]);
                 send_register(eee, &(eee->supernode));
-                start_punch(eee, scan);
+                if (scan->punch_start_time == 0 && !scan->punch_failed)
+                    send_query_peer(eee, scan->mac_addr);
             }
         }
 
@@ -1823,11 +1824,8 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                 traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/3)",
                            PEER_ID(mac_tmp, scan),
                            scan->punch_retry_count);
-                if (scan->num_sockets >= 2 && valid_lan_sock(&scan->sockets[1])) {
-                    try_send_register_lan(eee, 1, scan->mac_addr,
-                                          &scan->sockets[0], &scan->sockets[1]);
-                }
-                start_punch(eee, scan);
+                /* Trigger a fresh bidirectional PUNCH via SN instead of punching alone. */
+                send_query_peer(eee, scan->mac_addr);
             }
         }
         prev = scan;
@@ -1977,7 +1975,6 @@ static void check_keepalive( n2n_edge_t * eee, time_t now )
                     scan->register_retry_count = 0;
                     scan->psp_logged         = 0;
                     send_query_peer(eee, scan->mac_addr);
-                    start_punch(eee, scan);
                     /* Re-register now: otherwise relayed replies go to our old NAT address for up to 30s. */
                     eee->last_register_req = 0;
                     /* Keep scan in known_peers — relay works immediately */
@@ -5371,13 +5368,6 @@ process_n2n_packet:
             }
 
             if (known) {
-                /* Skip punch handover for a live direct peer. */
-                if (known->direct_seen != 0 &&
-                    (n2n_now() - known->direct_seen) < PUNCH_DIRECT_ALIVE_SECS) {
-                    PEERS_UNLOCK(eee);
-                    return 1;
-                }
-
                 struct peer_info *prev = NULL, *scan = eee->known_peers;
                 while (scan && memcmp(scan->mac_addr, pi.mac, N2N_MAC_SIZE) != 0) {
                     prev = scan; scan = scan->next;

@@ -2879,8 +2879,14 @@ static void push_nat_to_community( n2n_sn_t *sss,
                                (changed->last_fwd_time != 0 &&
                                 (now - changed->last_fwd_time) < SN_FWD_PUNCH_ACTIVE_SECS &&
                                 memcmp(changed->last_fwd_mac, p->mac_addr, N2N_MAC_SIZE) == 0)) );
-        if ( communicating )
+        if ( communicating &&
+             p->sockets[0].family != 0 && changed->sockets[0].family != 0 )
+        {
+            /* Always wake BOTH sides together: unilateral PUNCH cannot open a
+             * symmetric/port-restricted NAT pair. */
             sn_send_punch_info( sss, community, p, changed );
+            sn_send_punch_info( sss, community, changed, p );
+        }
     }
     /* Then the plain PEER_INFO (no PUNCH) to everyone else, so they just
      * refresh their local info without starting a punch. */
@@ -3917,10 +3923,6 @@ static int process_udp( n2n_sn_t * sss,
         struct peer_info *target = find_peer_by_mac( sss->edges, query.targetMac );
         if ( target )
         {
-            /* Punch pair: the first QUERY forms the pair; while handoffs are
-             * live the direct reply is suppressed (double PUNCH traffic).
-             * A stale pair (punches stopped) gets its reply back, waking a
-             * fresh round. */
             struct peer_info *requester = find_peer_by_mac( sss->edges, query.srcMac );
             int pair_new = sn_pair_touch( sss, cmn.community,
                                           query.srcMac, query.targetMac, now );
@@ -3937,10 +3939,13 @@ static int process_udp( n2n_sn_t * sss,
                         pp->b_reg = now;
                 }
             }
-            struct sn_punch_pair *qpair = sn_pair_find( sss, cmn.community,
-                                                        query.srcMac, query.targetMac );
-            int reply = pair_new || !qpair ||
-                        ( now - qpair->last_exchanged ) >= PUNCH_QUERY_REFRESH_SECS;
+            /* r278-style edge punching sends PROBE only and never re-registers
+             * with PUNCH_ROUND, so every QUERY must wake BOTH sides.  If either
+             * side is unknown / has no usable endpoint, send neither PUNCH side
+             * (never create a one-sided punch). */
+            int reply = ( requester != NULL &&
+                          requester->sockets[0].family != 0 &&
+                          target->sockets[0].family != 0 );
             if ( reply )
             {
             memset( &cmn2, 0, sizeof(cmn2) );
