@@ -1784,7 +1784,8 @@ static int update_edge( n2n_sn_t * sss,
                     sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
                     sn_refresh_same_lan(scan, local_sock, local_sock_ena);
                     scan->last_seen = now;
-                    return had_sock6 ? 0 : 1;
+                    (void)had_sock6;
+                    return 3; /* alt-family address changed: push fresh endpoint to community */
                 }
                 /* IPv4 alt: primary was IPv6 */
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
@@ -1797,7 +1798,7 @@ static int update_edge( n2n_sn_t * sss,
                 sn_append_lan_socket(scan, local_sock, local_sock_ena, sender_sock);
                 sn_refresh_same_lan(scan, local_sock, local_sock_ena);
                 scan->last_seen = now;
-                return 1;
+                return 3; /* alt-family address changed: push fresh endpoint to community */
             }
 
             memcpy(scan->community_name, community, sizeof(n2n_community_t) );

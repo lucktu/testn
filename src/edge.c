@@ -1283,6 +1283,43 @@ static void refresh_local_sock( n2n_edge_t * eee )
 }
 
 /** Send a QUERY_PEER packet to supernode asking for target's address. */
+static void send_query_peer( n2n_edge_t * eee, const n2n_mac_t targetMac );
+
+#define PEER_ACTIVE_COMM_SECS 30
+
+/* Active pair only: live direct keepalive or relay traffic within window. */
+static int peer_is_active( const struct peer_info *p, time_t now )
+{
+    if (!p) return 0;
+    if (p->direct_seen != 0) return 1;
+    if (p->last_query_sent != 0 &&
+        (now - p->last_query_sent) <= PEER_ACTIVE_COMM_SECS) return 1;
+    if (p->last_seen != 0 &&
+        (now - p->last_seen) <= PEER_ACTIVE_COMM_SECS) return 1;
+    return 0;
+}
+
+/* Our own public address changed: only active direct/relay peers are re-punched
+ * from both sides via SN PUNCH; idle peers are left alone. */
+static void requery_direct_peers( n2n_edge_t * eee )
+{
+    time_t now = n2n_now();
+    PEERS_LOCK(eee);
+    for (int pass = 0; pass < 2; pass++) {
+        struct peer_info *p = (pass == 0) ? eee->known_peers : eee->pending_peers;
+        for (; p != NULL; p = p->next) {
+            if (peer_is_active(p, now)) {
+                p->direct_seen = 0;
+                p->keepalive_fails = 0;
+                p->last_probe_sent = 0;
+                send_query_peer(eee, p->mac_addr);
+            }
+        }
+    }
+    eee->cached_dst_valid = 0;
+    PEERS_UNLOCK(eee);
+}
+
 static void send_query_peer( n2n_edge_t * eee, const n2n_mac_t targetMac )
 {
     uint8_t          pktbuf[N2N_PKT_BUF_SIZE];
@@ -4635,6 +4672,56 @@ static int active_addr_matches(const struct peer_info *p, const n2n_sock_t *s)
     return 0;
 }
 
+/* Learn a real direct sender endpoint (PROBE/PROBE_ACK) for a known peer.
+ * Returns 1 when any active/public/LAN endpoint changed. */
+static int peer_update_from_sender(struct peer_info *p, const n2n_sock_t *sender)
+{
+    int changed = 0;
+    if (!p || !sender || sender->family == 0)
+        return 0;
+
+    if (valid_lan_sock(sender)) {
+        if (p->sock.family == AF_INET && valid_lan_sock(&p->sock)) {
+            if (sock_equal(&p->sock, sender) != 0) {
+                p->sock = *sender;
+                p->sockets[1] = *sender;
+                p->num_sockets = 2;
+                changed = 1;
+            }
+        } else {
+            if (p->sock.family == AF_INET && !valid_lan_sock(&p->sock))
+                p->sockets[0] = p->sock;
+            p->sock = *sender;
+            p->sockets[1] = *sender;
+            p->num_sockets = 2;
+            changed = 1;
+        }
+    } else if (sender->family == AF_INET) {
+        if (p->sock.family == AF_INET && !valid_lan_sock(&p->sock)) {
+            if (sock_equal(&p->sock, sender) != 0) {
+                p->sock = *sender;
+                p->sockets[0] = *sender;
+                changed = 1;
+            }
+        } else if (p->sockets[0].family != AF_INET ||
+                   sock_equal(&p->sockets[0], sender) != 0) {
+            p->sockets[0] = *sender;
+            changed = 1;
+        }
+    } else if (sender->family == AF_INET6) {
+        if (p->sock6.family != AF_INET6 ||
+            sock_equal(&p->sock6, sender) != 0) {
+            p->sock6 = *sender;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        p->last_probe_sent = 0;
+        p->keepalive_fails = 0;
+    }
+    return changed;
+}
+
 /* Send a gratuitous ARP probe to a peer's assigned IP (gaming mode). */
 static void send_gaming_arp_probe (n2n_edge_t *eee, uint32_t assigned_ip)
 {
@@ -5134,6 +5221,14 @@ process_n2n_packet:
                 }
             } else {
                 known->last_seen = now;
+                int changed = peer_update_from_sender(known, &sender);
+                if (changed) {
+                    eee->cached_dst_valid = 0;
+                    /* Peer's direct address changed mid-keepalive: immediately
+                     * re-handshake toward the new endpoint on both sides. */
+                    send_register(eee, &sender);
+                    send_probe(eee, &sender, probe.srcMac);
+                }
                 if (active_addr_matches(known, &sender))
                     known->direct_seen = now;
             }
@@ -5152,6 +5247,12 @@ process_n2n_packet:
             struct peer_info *kp = find_peer_by_mac(eee->known_peers, ack.dstMac);
             if (kp) {
                 kp->last_seen = now;
+                int changed = peer_update_from_sender(kp, &sender);
+                if (changed) {
+                    eee->cached_dst_valid = 0;
+                    send_register(eee, &sender);
+                    send_probe(eee, &sender, ack.dstMac);
+                }
                 if (active_addr_matches(kp, &sender)) {
                     kp->direct_seen = now;
                     kp->last_probe_sent = 0;
@@ -5224,6 +5325,7 @@ process_n2n_packet:
                            do_punch ? " [PUNCH]" : "");
             }
 
+            time_t now_ts = n2n_now();
             PEERS_LOCK(eee);
             struct peer_info *known = find_peer_by_mac(eee->known_peers, pi.mac);
             struct peer_info *pending = find_peer_by_mac(eee->pending_peers, pi.mac);
@@ -5247,23 +5349,50 @@ process_n2n_packet:
                         PEERS_UNLOCK(eee);
                         return 1;
                     }
-                    /* Only a same-family address difference counts as a change. */
-                    if (pi.sockets[0].family == AF_INET) {
-                        if (known->sock.family == AF_INET &&
-                            sock_equal(&known->sock, &pi.sockets[0]) != 0) {
+                    /* Address change only matters for active direct/relay pairs. */
+                    if (peer_is_active(known, now_ts)) {
+                        const n2n_sock_t *old_pub4 = NULL;
+                        if (known->sock.family == AF_INET && !valid_lan_sock(&known->sock))
+                            old_pub4 = &known->sock;
+                        else if (known->sockets[0].family == AF_INET &&
+                                 !valid_lan_sock(&known->sockets[0]))
+                            old_pub4 = &known->sockets[0];
+                        if (pi.sockets[0].family == AF_INET && old_pub4 != NULL &&
+                            sock_equal(old_pub4, &pi.sockets[0]) != 0) {
                             addr_changed = 1;
                             eee->cached_dst_valid = 0;
                         }
-                    }
-                    if (!addr_changed && pi.sock6.family == AF_INET6) {
-                        if (known->sock6.family == AF_INET6 &&
+                        /* Only an active IPv6 mismatch counts; IPv6 metadata updates
+                         * while the active path is IPv4 must not break the direct path. */
+                        if (!addr_changed && pi.sock6.family == AF_INET6 &&
+                            known->sock.family != AF_INET &&
+                            known->sock6.family == AF_INET6 &&
                             sock_equal(&known->sock6, &pi.sock6) != 0) {
+                            addr_changed = 1;
+                            eee->cached_dst_valid = 0;
+                        }
+                        /* An active LAN address disappearing/changing also counts. */
+                        if (!addr_changed && valid_lan_sock(&known->sock) &&
+                            (pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
+                            valid_lan_sock(&pi.sockets[1]) &&
+                            sock_equal(&known->sock, &pi.sockets[1]) != 0) {
                             addr_changed = 1;
                             eee->cached_dst_valid = 0;
                         }
                     }
 
                     if (!addr_changed) {
+                        if (pi.sockets[0].family == AF_INET) {
+                            known->sockets[0] = pi.sockets[0];
+                            /* Idle known peer: keep its public endpoint fresh without punching. */
+                            if (!addr_changed && known->sock.family == AF_INET &&
+                                !valid_lan_sock(&known->sock))
+                                known->sock = pi.sockets[0];
+                        }
+                        if (!addr_changed && pi.sock6.family == AF_INET6 &&
+                            known->sock.family != AF_INET &&
+                            known->sock6.family == AF_INET6)
+                            known->sock6 = pi.sock6;
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
                             valid_lan_sock(&pi.sockets[1])) {
                             known->sockets[1] = pi.sockets[1];
@@ -5336,7 +5465,11 @@ process_n2n_packet:
                         if (nt) pending->nat_type = nt;
                     }
                     /* Do not refresh last_seen: SN metadata is not peer traffic. */
+                    int requery_active = addr_changed && peer_is_active(pending, now_ts);
                     PEERS_UNLOCK(eee);
+                    /* Only active direct/relay peers are re-punched. */
+                    if (requery_active)
+                        send_query_peer(eee, pi.mac);
                     if (eee->enable_gaming_mode && pi.assigned_ip != 0)
                         send_gaming_arp_probe(eee, pi.assigned_ip);
                     return 1;
@@ -5811,6 +5944,10 @@ process_n2n_packet:
                                 traceEvent(ip_changed ? TRACE_NORMAL : TRACE_INFO,
                                            "Our public address changed to %s",
                                            sock_to_cstr(sockbuf1, &eee->my_public_sock));
+                                /* Immediately trigger bilateral re-punch for all active direct peers
+                                 * (only for our current supernode's observation, not NAT-probe echoes). */
+                                if (sock_equal(&sender, &eee->supernode) == 0)
+                                    requery_direct_peers(eee);
 
                                 if (eee->nat_suppress_remap) {
                                     /* Fixed-port restore: keep the verdict from the random mapping */
