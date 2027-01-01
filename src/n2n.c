@@ -567,6 +567,7 @@ uint32_t ip4_prefixlen_to_netmask(uint8_t prefixlen) {
     return prefixlen ? htonl(~((1 << (32 - prefixlen)) - 1)) : 0;
 }
 
+/* Non-public IPv4: RFC1918, CGNAT 100.64/10, link-local 169.254/16, loopback 127/8. */
 int ipv4_is_nonpublic(const uint8_t addr[IPV4_SIZE]) {
     if (addr[0] == 10) return 1;
     if (addr[0] == 172 && addr[1] >= 16 && addr[1] <= 31) return 1;
