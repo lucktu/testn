@@ -3941,13 +3941,14 @@ static int process_udp( n2n_sn_t * sss,
                 }
             }
             /* r278-style edge punching sends PROBE only and never re-registers
-             * with PUNCH_ROUND, so every QUERY must wake BOTH sides.  If either
-             * side is unknown / has no usable endpoint, send neither PUNCH side
-             * (never create a one-sided punch). */
-            int reply = ( requester != NULL &&
-                          requester->sockets[0].family != 0 &&
-                          target->sockets[0].family != 0 );
-            if ( reply )
+             * with PUNCH_ROUND, so every QUERY must wake BOTH sides.  Each side
+             * is judged independently: the requester gets the target's PUNCH
+             * whenever the target has an endpoint (reply goes to the real
+             * recvfrom source), and the target gets the requester's PUNCH
+             * whenever the requester record exists (falling back to the
+             * recvfrom source for the requester address). */
+            int target_ok = ( target->sockets[0].family != 0 );
+            if ( target_ok )
             {
             memset( &cmn2, 0, sizeof(cmn2) );
             cmn2.ttl   = N2N_DEFAULT_TTL;
@@ -3995,8 +3996,10 @@ static int process_udp( n2n_sn_t * sss,
             }
             }
 
-            /* Simultaneous open: also push A's address to B so B punches back */
-            if ( requester && reply )
+            /* Simultaneous open: also push A's address to B so B punches back.
+             * This is NOT gated on target_ok beyond target's send address: as
+             * long as requester exists we wake the target too. */
+            if ( requester && target_ok )
             {
                 n2n_PEER_INFO_t pi2;
                 n2n_common_t    cmn3;
@@ -4016,11 +4019,14 @@ static int process_udp( n2n_sn_t * sss,
                 if (requester->num_sockets > 1 &&
                     sn_lan_sock_valid(&requester->sockets[1], NULL))
                     pi2.aflags |= N2N_AFLAGS_LOCAL_SOCKET;
-                /* Always put IPv4 in sockets[0] if available */
+                /* Always put IPv4 in sockets[0] if available; fall back to the
+                 * real recvfrom source so a target PUNCH is never skipped. */
                 if (requester->sock.family == AF_INET)
                     pi2.sockets[0] = requester->sock;
                 else if (requester->sock6.family == AF_INET6)
                     pi2.sockets[0] = requester->sock6;
+                else
+                    sock_from_sender(&pi2.sockets[0], sender_sock);
                 if (pi2.aflags & N2N_AFLAGS_LOCAL_SOCKET)
                     pi2.sockets[1] = requester->sockets[1];
                 if (requester->sock6.family == AF_INET6) {
@@ -4467,7 +4473,7 @@ static int process_udp( n2n_sn_t * sss,
 
         /* NAT type/address changed with a stable registration: push the fresh
          * PEER_INFO to the community, else peers keep pointing at the abandoned endpoint. */
-        if ( is_new_edge == 2 || is_new_edge == 3 )
+        if ( is_new_edge == 1 || is_new_edge == 2 || is_new_edge == 3 )
             push_nat_to_community( sss,
                                    find_peer_by_mac(sss->edges, reg.edgeMac),
                                    cmn.community, is_new_edge == 3 );

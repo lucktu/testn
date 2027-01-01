@@ -1756,7 +1756,9 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
                            macaddr_str(mac_tmp, scan->mac_addr));
                 send_register(eee, &scan->sockets[0]);
                 send_register(eee, &(eee->supernode));
-                if (scan->punch_start_time == 0 && !scan->punch_failed)
+                /* Always wake the peer through the SN as well: a local
+                 * REGISTER/PROBE alone would be a one-sided punch. */
+                if (!scan->punch_failed)
                     send_query_peer(eee, scan->mac_addr);
             }
         }
@@ -5564,11 +5566,16 @@ process_n2n_packet:
                                       &pending->sockets[0], &pending->sockets[1]);
             }
 
-            /* WAN/IPv6 track: starts immediately and runs in parallel with LAN. */
+            /* WAN/IPv6 track: starts immediately and runs in parallel with LAN.
+             * Always send an explicit REGISTER too (try_send_register only
+             * probes when the pending entry already exists), so both sides
+             * open their NAT mapping and confirm each other at the same time. */
             if (pending->sock.family == AF_INET) {
                 try_send_register(eee, 1, pi.mac, &pending->sock);
+                send_register(eee, &pending->sock);
             } else if (pending->sock6.family == AF_INET6) {
                 try_send_register(eee, 1, pi.mac, &pending->sock6);
+                send_register(eee, &pending->sock6);
             }
 
             PEERS_UNLOCK(eee);
