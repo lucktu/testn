@@ -1009,14 +1009,6 @@ static int same_subnet(const n2n_sock_t *sock1, const n2n_sock_t *sock2) {
     return 0;
 }
 
-/** A usable LAN endpoint must be IPv4, non-zero port, private (non-public)
- *  and not loopback.  Never let a public address occupy the LAN slot. */
-static int valid_lan_sock(const n2n_sock_t *s) {
-    if (!s || s->family != AF_INET || s->port == 0) return 0;
-    if (s->addr.v4[0] == 127) return 0;
-    return ipv4_is_nonpublic(s->addr.v4);
-}
-
 /** Dynamically find best local IP that matches peer's subnet by enumerating all interfaces.
  *  Returns 1 and fills best_ip if found, 0 if not found. */
 static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock, n2n_sock_t * best_ip) {
@@ -1042,7 +1034,9 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
                 if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
                     struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
                     uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ipv4_is_nonpublic((const uint8_t*)&pAddr->sin_addr.s_addr);
+                    int is_private = ((addr_ip >> 24) == 10) ||
+                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                                     ((addr_ip >> 16) == (192 << 8 | 168));
                     if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
                         /* Skip if same as local_sock (already checked) */
                         if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0) {
@@ -1088,7 +1082,9 @@ static int find_best_local_ip(n2n_edge_t * eee, const n2n_sock_t * peer_lan_sock
             
             pAddr = (struct sockaddr_in *)ifa->ifa_addr;
             addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ipv4_is_nonpublic((const uint8_t*)&pAddr->sin_addr.s_addr);
+            is_private = ((addr_ip >> 24) == 10) ||
+                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                         ((addr_ip >> 16) == (192 << 8 | 168));
             if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
                 /* Skip if same as local_sock (already checked) */
                 if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
@@ -1148,7 +1144,9 @@ static void set_localip( n2n_edge_t * eee )
         sa.sin_family == AF_INET && sa.sin_addr.s_addr != 0)
     {
         uint32_t ip = ntohl(sa.sin_addr.s_addr);
-        int is_private = ipv4_is_nonpublic((const uint8_t*)&sa.sin_addr.s_addr);
+        int is_private = ((ip >> 24) == 10) ||
+                         ((ip & 0xFFF00000) == 0xAC100000) ||
+                         ((ip >> 16) == (192 << 8 | 168));
         if (is_private && ip != ntohl(eee->device.ip_addr)) {
             eee->local_sock.family = AF_INET;
             eee->local_sock.port   = local_port;
@@ -1179,7 +1177,9 @@ static void set_localip( n2n_edge_t * eee )
                 if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
                     struct sockaddr_in *pAddr = (struct sockaddr_in *)pUnicast->Address.lpSockaddr;
                     uint32_t addr_ip = ntohl(pAddr->sin_addr.s_addr);
-                    int is_private = ipv4_is_nonpublic((const uint8_t*)&pAddr->sin_addr.s_addr);
+                    int is_private = ((addr_ip >> 24) == 10) ||
+                                     ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                                     ((addr_ip >> 16) == (192 << 8 | 168));
                     if (!is_private || addr_ip == ntohl(eee->device.ip_addr)) {
                         pUnicast = pUnicast->Next;
                         continue;
@@ -1224,7 +1224,9 @@ static void set_localip( n2n_edge_t * eee )
             
             pAddr = (struct sockaddr_in *)ifa->ifa_addr;
             addr_ip = ntohl(pAddr->sin_addr.s_addr);
-            is_private = ipv4_is_nonpublic((const uint8_t*)&pAddr->sin_addr.s_addr);
+            is_private = ((addr_ip >> 24) == 10) ||
+                         ((addr_ip & 0xFFF00000) == 0xAC100000) ||
+                         ((addr_ip >> 16) == (192 << 8 | 168));
             if (is_private && addr_ip != ntohl(eee->device.ip_addr)) {
                 /* Skip if same as local_sock */
                 if (eee->local_sock_ena && memcmp(&pAddr->sin_addr.s_addr, eee->local_sock.addr.v4, IPV4_SIZE) == 0)
@@ -1553,7 +1555,7 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
     while ( scan ) {
         /* LAN punch phase: retransmit REGISTER to LAN address */
         if ( scan->num_sockets == 2 && !scan->lan_punch_done &&
-             scan->lan_punch_start != 0 && valid_lan_sock(&scan->sockets[1]) )
+             scan->lan_punch_start != 0 )
         {
             time_t lan_elapsed = now - scan->lan_punch_start;
             
@@ -1989,11 +1991,6 @@ void try_send_register_lan( n2n_edge_t * eee,
                         const n2n_sock_t * peer,
                         const n2n_sock_t * local_sock )
 {
-    /* Never use a public/loopback/invalid endpoint as the LAN target. */
-    if (!valid_lan_sock(local_sock)) {
-        try_send_register(eee, from_supernode, mac, peer);
-        return;
-    }
     struct peer_info * scan = find_peer_by_mac( eee->pending_peers, mac );
     n2n_sock_t found_ip;
     n2n_sock_t best_local_sock;
@@ -3645,7 +3642,7 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                const n2n_sock_t * ipv6_candidate )
 {
     int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    valid_lan_sock(lan_sock) &&
+                    lan_sock->family != 0 && lan_sock->port != 0 &&
                     eee->my_public_sock.family == AF_INET &&
                     pub_sock->family == AF_INET &&
                     memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
@@ -3654,14 +3651,16 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
     if (same_lan) {
         n2n_sock_t lan = *lan_sock;
         n2n_sock_str_t lanbuf;
-        /* Keep the peer's real LAN port; never replace it with the public port. */
+        lan.port = pub_sock->port;
         traceEvent(TRACE_INFO, "Same public IP - trying LAN direct: %s",
                    sock_to_cstr(lanbuf, &lan));
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && valid_lan_sock(&pending->sockets[1])) {
-            send_register(eee, &pending->sockets[1]);
+        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
+            n2n_sock_t lan = pending->sockets[1];
+            lan.port = pending->sockets[0].port;
+            send_register(eee, &lan);
         }
     }
 
@@ -3956,8 +3955,14 @@ process_n2n_packet:
 
             decode_REGISTER( &reg, &cmn, udp_buf, &rem, &idx );
 
-            /* Never replace the observed public sender with the private address
-             * carried in reg.sock: reg.sock is only the peer's LAN candidate. */
+            if ( reg.sock.family &&
+                 eee->my_public_sock.family == AF_INET &&
+                 sender.family == AF_INET &&
+                 memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
+            {
+                orig_sender = &(reg.sock);
+            }
+
             traceEvent(TRACE_INFO, "Rx REGISTER src=%s dst=%s from peer %s (%s)",
                        macaddr_str( mac_buf1, reg.srcMac ),
                        macaddr_str( mac_buf2, reg.dstMac ),
@@ -3970,17 +3975,17 @@ process_n2n_packet:
                 PEERS_LOCK(eee);
                 struct peer_info *scan = find_peer_by_mac(eee->known_peers, reg.srcMac);
                 if (NULL == scan) {
-                    if ( valid_lan_sock(&reg.sock) &&
+                    if ( reg.sock.family != 0 && reg.sock.port != 0 &&
                          eee->local_sock_ena &&
                          eee->my_public_sock.family == AF_INET &&
                          sender.family == AF_INET &&
                          memcmp(eee->my_public_sock.addr.v4, sender.addr.v4, IPV4_SIZE) == 0 )
                     {
-                        /* Keep reg.sock's real LAN port; orig_sender stays the
-                         * observed public endpoint. */
+                        n2n_sock_t lan_sock = reg.sock;
+                        lan_sock.port = orig_sender->port;
                         traceEvent(TRACE_INFO, "Rx REGISTER with LAN addr %s - trying LAN direct",
-                                   sock_to_cstr(sockbuf1, &reg.sock));
-                        try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &reg.sock);
+                                   sock_to_cstr(sockbuf1, &lan_sock));
+                        try_send_register_lan(eee, from_supernode, reg.srcMac, orig_sender, &lan_sock);
                     } else {
                         try_send_register(eee, from_supernode, reg.srcMac, orig_sender);
                     }
@@ -3997,11 +4002,6 @@ process_n2n_packet:
                         } else {
                             scan->last_seen = n2n_now();
                         }
-                    }
-                    /* Refresh the LAN slot from reg.sock (never from the public sender). */
-                    if (valid_lan_sock(&reg.sock)) {
-                        scan->sockets[1] = reg.sock;
-                        scan->num_sockets = 2;
                     }
                     /* Update version/os_name from REGISTER */
                     if (reg.version[0] != '\0') {
@@ -4151,9 +4151,19 @@ process_n2n_packet:
                            do_punch ? " [PUNCH]" : "");
             }
 
-            /* SAME_LAN_AS_SN: keep the peer's real LAN address as-is.  It must
-             * NOT be rewritten to the supernode's public IP with the peer's
-             * local port (that port is not the SN's NAT mapping). */
+            /* If peer is in same LAN as supernode, replace its private IP
+             * with supernode's public IP (keeping peer's port). */
+            if ((pi.aflags & N2N_AFLAGS_SAME_LAN_AS_SN) && eee->supernode.family != 0) {
+                if (pi.sockets[0].family == AF_INET) {
+                    if (eee->supernode.family == AF_INET) {
+                        memcpy(pi.sockets[0].addr.v4, eee->supernode.addr.v4, IPV4_SIZE);
+                    } else if (eee->supernode_alt.family == AF_INET) {
+                        memcpy(pi.sockets[0].addr.v4, eee->supernode_alt.addr.v4, IPV4_SIZE);
+                    }
+                    traceEvent(TRACE_INFO, "SAME_LAN_AS_SN: replaced IPv4 with SN IP %s",
+                               sock_to_cstr(sockbuf1, &pi.sockets[0]));
+                }
+            }
 
             PEERS_LOCK(eee);
             struct peer_info *known = find_peer_by_mac(eee->known_peers, pi.mac);
@@ -4200,7 +4210,7 @@ process_n2n_packet:
 
                     if (!addr_changed) {
                         if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                            valid_lan_sock(&pi.sockets[1])) {
+                            pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                             known->sockets[1] = pi.sockets[1];
                             known->num_sockets = 2;
                         }
@@ -4239,7 +4249,7 @@ process_n2n_packet:
                         pending->sockets[0] = pi.sockets[0];
                     }
                     if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                        valid_lan_sock(&pi.sockets[1])) {
+                        pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                         pending->sockets[1] = pi.sockets[1];
                         pending->num_sockets = 2;
                     }
@@ -4279,7 +4289,7 @@ process_n2n_packet:
                 pending->sockets[0] = pi.sockets[0];
                 pending->num_sockets = 1;
                 if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    valid_lan_sock(&pi.sockets[1])) {
+                    pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                     pending->sockets[1] = pi.sockets[1];
                     pending->num_sockets = 2;
                 }
@@ -4339,7 +4349,7 @@ process_n2n_packet:
             else pending->sock = pi.sockets[0];
             pending->sockets[0] = pi.sockets[0];
             if ((pi.aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                valid_lan_sock(&pi.sockets[1])) {
+                pi.sockets[1].family != 0 && pi.sockets[1].port != 0) {
                 pending->sockets[1] = pi.sockets[1];
                 pending->num_sockets = 2;
             } else {
@@ -4522,10 +4532,6 @@ process_n2n_packet:
                         {
                             traceEvent(TRACE_NORMAL, "Our public address changed to %s",
                                        sock_to_cstr(sockbuf1, &eee->my_public_sock));
-                            /* Public path changed: refresh local_sock from the
-                             * current UDP socket so the LAN endpoint/port stays
-                             * consistent with the active mapping. */
-                            set_localip(eee);
                         }
 
                         /* TODO: store sn_bak for backup supernode failover */

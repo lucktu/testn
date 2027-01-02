@@ -356,7 +356,6 @@ extern char * sock_to_cstr( n2n_sock_str_t out,
                             const n2n_sock_t * sock );
 
 extern uint32_t ip4_prefixlen_to_netmask(uint8_t prefixlen);
-extern int ipv4_is_nonpublic(const uint8_t addr[IPV4_SIZE]);
 
 extern int sock_equal( const n2n_sock_t * a,
                        const n2n_sock_t * b );
